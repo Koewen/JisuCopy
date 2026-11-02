@@ -366,15 +366,14 @@ pub fn get_volume_serial(path: &Path) -> Option<u32> {
 
     let mut serial = 0u32;
     unsafe {
+        // windows-0.58 signature: buffers are Option<&mut [u16]>, sizes derived from the slice
         let res = windows::Win32::Storage::FileSystem::GetVolumeInformationW(
             PCWSTR(volume_path.as_ptr()),
-            None,
             None,
             Some(&mut serial),
             None,
             None,
             None,
-            0,
         );
         if res.is_ok() {
             Some(serial)
