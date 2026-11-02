@@ -4,8 +4,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{Manager, Emitter, Listener};
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
-use tauri::tray::TrayIconBuilder;
 
 #[derive(Clone, serde::Serialize)]
 struct StartPayload {
@@ -67,25 +65,8 @@ pub fn run() {
           }
       }
       
-      // Setup tray icon menu
-      let quit_item = MenuItemBuilder::new("Quit")
-          .id("quit")
-          .build(app)?;
+      // Tray icon removed (no-tray build): fully invisible daemon
 
-      let tray_menu = MenuBuilder::new(app)
-          .item(&quit_item)
-          .build()?;
-
-      let _tray = TrayIconBuilder::new()
-          .icon(app.default_window_icon().unwrap().clone())
-          .menu(&tray_menu)
-          .on_menu_event(|app, event| {
-              if event.id() == "quit" {
-                  app.exit(0);
-              }
-          })
-          .build(app)?;
-      
       // Create channel for copy jobs
       let (copy_tx, copy_rx) = std::sync::mpsc::channel::<Job>();
       

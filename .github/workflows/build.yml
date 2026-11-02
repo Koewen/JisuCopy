@@ -1,0 +1,38 @@
+name: Build Windows binaries
+
+on:
+  push:
+    branches: [master, main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build GUI (no-tray)
+        run: cargo build --release --package better_copy_gui
+
+      - name: Build CLI
+        run: cargo build --release --package bcopy
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\better_copy_gui.exe dist\
+          Copy-Item target\release\bcopy.exe dist\
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bettercopy-notray
+          path: dist/
