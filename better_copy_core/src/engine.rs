@@ -111,7 +111,7 @@ fn copy_file_win32(
         match res {
             Ok(()) => {
                 global_state.files_completed.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                return Ok(());
             }
             Err(e) => {
                 if global_state.cancel_flag.load(Ordering::Relaxed) {
