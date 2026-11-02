@@ -18,7 +18,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
 
-use crate::profiler::profile_device;
+use crate::profiler::{get_volume_serial, profile_device, DeviceClass};
 use crate::walker::build_work_list;
 
 // Win32 copy flag constant
@@ -63,7 +63,7 @@ unsafe extern "system" fn copy_progress_routine(
     let current = total_bytes_transferred as u64;
     let delta = current - state.last_bytes.get();
     state.last_bytes.set(current);
-    global.bytes_completed.fetch_add(delta, Ordering::SeqCst);
+    global.bytes_completed.fetch_add(delta, Ordering::Relaxed);
 
     0 // PROGRESS_CONTINUE
 }
@@ -71,14 +71,18 @@ unsafe extern "system" fn copy_progress_routine(
 
 
 /// Copy a single file using Win32 CopyFileExW with unbuffered write options for large files.
+/// Accepts pre-encoded wide paths (computed once during the walk phase) to avoid
+/// re-encoding every path on the hot copy path.
+/// Retries with backoff on sharing/lock violations (source file being written by
+/// another process), rolling back the global byte counter before each retry.
 fn copy_file_win32(
-    src: &Path,
-    dest: &Path,
+    src_wide: &[u16],
+    dest_wide: &[u16],
     size: u64,
     global_state: &ProgressState,
 ) -> Result<(), String> {
-    let src_wide: Vec<u16> = src.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-    let dest_wide: Vec<u16> = dest.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    const ERROR_SHARING_VIOLATION: u32 = 32;
+    const ERROR_LOCK_VIOLATION: u32 = 33;
 
     // Fail if exists to prevent silent overwrite, and bypass caching for large files.
     let mut flags = COPY_FILE_FAIL_IF_EXISTS;
@@ -91,33 +95,50 @@ fn copy_file_win32(
         last_bytes: Cell::new(0),
     };
 
-    unsafe {
-        let res = CopyFileExW(
-            PCWSTR(src_wide.as_ptr()),
-            PCWSTR(dest_wide.as_ptr()),
-            Some(copy_progress_routine),
-            Some(&file_state as *const _ as *const std::ffi::c_void),
-            None,
-            flags,
-        );
+    let mut attempt: u64 = 0;
+    loop {
+        let res = unsafe {
+            CopyFileExW(
+                PCWSTR(src_wide.as_ptr()),
+                PCWSTR(dest_wide.as_ptr()),
+                Some(copy_progress_routine),
+                Some(&file_state as *const _ as *const std::ffi::c_void),
+                None,
+                flags,
+            )
+        };
 
-        if res.is_ok() {
-            global_state.files_completed.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        } else {
-            let err = res.err().map(|e| e.to_string()).unwrap_or_else(|| "Unknown Win32 error".to_string());
-            if global_state.cancel_flag.load(Ordering::Relaxed) {
-                Err("Cancelled".to_string())
-            } else {
-                global_state.files_completed.fetch_add(1, Ordering::SeqCst);
-                Err(err)
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if global_state.cancel_flag.load(Ordering::Relaxed) {
+                    return Err("Cancelled".to_string());
+                }
+                let win32_code = (e.code().0 as u32) & 0xFFFF;
+                let retryable = win32_code == ERROR_SHARING_VIOLATION || win32_code == ERROR_LOCK_VIOLATION;
+                if retryable && attempt < 3 {
+                    attempt += 1;
+                    // CopyFileExW restarts from byte 0 on retry; roll back the bytes
+                    // already counted from the partial attempt so progress stays truthful.
+                    global_state.bytes_completed.fetch_sub(file_state.last_bytes.get(), Ordering::Relaxed);
+                    file_state.last_bytes.set(0);
+                    thread::sleep(Duration::from_millis(250 * attempt));
+                    continue;
+                }
+                return Err(e.to_string());
             }
         }
     }
 }
 
 fn apply_directory_timestamps(dirs: &[crate::walker::CopyItem]) -> Result<(), String> {
-    for dir in dirs {
+    // Deepest-first order (defensive): on filesystems that propagate child timestamp
+    // writes into the parent directory index, restoring children first would clobber
+    // parent timestamps that were already set.
+    let mut sorted: Vec<&crate::walker::CopyItem> = dirs.iter().collect();
+    sorted.sort_by(|a, b| b.dest_path.as_os_str().len().cmp(&a.dest_path.as_os_str().len()));
+
+    for dir in sorted {
         let dest_wide: Vec<u16> = dir.dest_path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let handle = CreateFileW(
@@ -289,20 +310,13 @@ pub fn run_engine_with_work_list(
         }
     }
 
-    // Determine same-volume fast rename eligibility for moves
-    let is_same_volume = if is_move {
-        let dest_profile = profile_device(dest);
-        let mut same = true;
-        for src in sources {
-            let src_profile = profile_device(src);
-            if src_profile.physical_device_number != dest_profile.physical_device_number
-                || src_profile.physical_device_number.is_none()
-            {
-                same = false;
-                break;
-            }
-        }
-        same
+    // Determine same-volume fast rename eligibility for moves.
+    // Use volume serial numbers, NOT physical device numbers: two partitions on the
+    // same physical disk share a device number but are different volumes, where an
+    // instant rename is impossible. MOVEFILE_COPY_ALLOWED is kept as a safety net.
+    let is_same_volume = if is_move && !sources.is_empty() {
+        let dest_serial = get_volume_serial(dest);
+        dest_serial.is_some() && sources.iter().all(|s| get_volume_serial(s) == dest_serial)
     } else {
         false
     };
@@ -326,21 +340,18 @@ pub fn run_engine_with_work_list(
                 if cancel_flag.load(Ordering::Relaxed) {
                     break;
                 }
-                let src_wide: Vec<u16> = item.src_path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-                let dest_wide: Vec<u16> = item.dest_path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
                 unsafe {
                     let res = MoveFileExW(
-                        PCWSTR(src_wide.as_ptr()),
-                        PCWSTR(dest_wide.as_ptr()),
+                        PCWSTR(item.src_wide.as_ptr()),
+                        PCWSTR(item.dest_wide.as_ptr()),
                         MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED,
                     );
                     if res.is_ok() {
-                        global_state.files_completed.fetch_add(1, Ordering::SeqCst);
-                        global_state.bytes_completed.fetch_add(item.size, Ordering::SeqCst);
+                        global_state.files_completed.fetch_add(1, Ordering::Relaxed);
+                        global_state.bytes_completed.fetch_add(item.size, Ordering::Relaxed);
                     } else {
                         let err = res.err().map(|e| e.to_string()).unwrap_or_else(|| "Move error".to_string());
                         global_state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), err));
-                        global_state.files_completed.fetch_add(1, Ordering::SeqCst);
                     }
                 }
             }
@@ -350,21 +361,18 @@ pub fn run_engine_with_work_list(
             if cancel_flag.load(Ordering::Relaxed) {
                 break;
             }
-            let src_wide: Vec<u16> = item.src_path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-            let dest_wide: Vec<u16> = item.dest_path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
             unsafe {
                 let res = MoveFileExW(
-                    PCWSTR(src_wide.as_ptr()),
-                    PCWSTR(dest_wide.as_ptr()),
+                    PCWSTR(item.src_wide.as_ptr()),
+                    PCWSTR(item.dest_wide.as_ptr()),
                     MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED,
                 );
                 if res.is_ok() {
-                    global_state.files_completed.fetch_add(1, Ordering::SeqCst);
-                    global_state.bytes_completed.fetch_add(item.size, Ordering::SeqCst);
+                    global_state.files_completed.fetch_add(1, Ordering::Relaxed);
+                    global_state.bytes_completed.fetch_add(item.size, Ordering::Relaxed);
                 } else {
                     let err = res.err().map(|e| e.to_string()).unwrap_or_else(|| "Move error".to_string());
                     global_state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), err));
-                    global_state.files_completed.fetch_add(1, Ordering::SeqCst);
                 }
             }
         }
@@ -403,7 +411,7 @@ pub fn run_engine_with_work_list(
                 if cancel_flag.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Err(e) = copy_file_win32(&item.src_path, &item.dest_path, item.size, &global_state) {
+                if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &global_state) {
                     global_state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), e));
                 }
             }
@@ -412,14 +420,19 @@ pub fn run_engine_with_work_list(
                     if cancel_flag.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Err(e) = copy_file_win32(&item.src_path, &item.dest_path, item.size, &global_state) {
+                    if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &global_state) {
                         global_state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), e));
                     }
                 }
             }
         } else {
-            // 1. Large-file pool: Capped at min(2, concurrency) workers to prevent I/O seek contention
-            let large_workers = std::cmp::min(2, concurrency);
+            // 1. Large-file pool: on SSD/NVMe destinations allow wider parallelism (parallel
+            //    streams raise queue depth and NVMe throughput); keep it low on seek-bound
+            //    devices. HDD profile already takes the sequential (concurrency == 1) path.
+            let large_workers = match profile.class {
+                DeviceClass::SsdNvme | DeviceClass::Unknown => std::cmp::min(4, concurrency),
+                _ => std::cmp::min(2, concurrency),
+            };
             let mut large_threads = Vec::new();
             for _ in 0..large_workers {
                 let idx = large_idx.clone();
@@ -432,12 +445,12 @@ pub fn run_engine_with_work_list(
                         if c_flag.load(Ordering::Relaxed) {
                             break;
                         }
-                        let current = idx.fetch_add(1, Ordering::SeqCst);
+                        let current = idx.fetch_add(1, Ordering::Relaxed);
                         if current >= items.len() {
                             break;
                         }
                         let item = &items[current];
-                        if let Err(e) = copy_file_win32(&item.src_path, &item.dest_path, item.size, &state) {
+                        if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &state) {
                             state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), e));
                         }
                     }
@@ -457,7 +470,7 @@ pub fn run_engine_with_work_list(
                         if c_flag.load(Ordering::Relaxed) {
                             break;
                         }
-                        let current = idx.fetch_add(1, Ordering::SeqCst);
+                        let current = idx.fetch_add(1, Ordering::Relaxed);
                         if current >= dirs.len() {
                             break;
                         }
@@ -466,7 +479,7 @@ pub fn run_engine_with_work_list(
                             if c_flag.load(Ordering::Relaxed) {
                                 break;
                             }
-                            if let Err(e) = copy_file_win32(&item.src_path, &item.dest_path, item.size, &state) {
+                            if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &state) {
                                 state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), e));
                             }
                         }
@@ -548,9 +561,10 @@ pub fn run_engine_with_work_list(
         let _ = SetThreadExecutionState(ES_CONTINUOUS);
     }
 
-    let completed = global_state.files_completed.load(Ordering::Relaxed);
-    let total_failed = failures.len();
-    let files_copied = if completed >= total_failed { completed - total_failed } else { 0 };
+    // files_completed is only incremented on success (failures are recorded separately),
+    // so the success count is the counter itself. skipped_links and directory-creation
+    // failures were never counted into it, avoiding the previous double-subtraction.
+    let files_copied = global_state.files_completed.load(Ordering::Relaxed);
 
     EngineSummary {
         files_copied,
@@ -669,24 +683,22 @@ pub fn run_delete_engine_with_delete_list(
                     if c_flag.load(Ordering::Relaxed) {
                         break;
                     }
-                    let current = idx.fetch_add(1, Ordering::SeqCst);
+                    let current = idx.fetch_add(1, Ordering::Relaxed);
                     if current >= items.len() {
                         break;
                     }
                     let path = &items[current];
-                    
-                    // Note: Check if metadata is directory for directory symlinks/junctions
-                    let res = if path.is_dir() {
-                        fs::remove_dir(path)
-                    } else {
-                        fs::remove_file(path)
-                    };
-                    
+
+                    // Entries in the delete list are files or reparse links (directories
+                    // live in `dirs`). remove_file handles both; fall back to remove_dir
+                    // only if the entry turns out to be a directory.
+                    let res = fs::remove_file(path).or_else(|_| fs::remove_dir(path));
+
                     if let Err(e) = res {
                         state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), e.to_string()));
+                    } else {
+                        state.files_completed.fetch_add(1, Ordering::Relaxed);
                     }
-                    
-                    state.files_completed.fetch_add(1, Ordering::SeqCst);
                 }
             }));
         }
@@ -722,9 +734,8 @@ pub fn run_delete_engine_with_delete_list(
         let _ = SetThreadExecutionState(ES_CONTINUOUS);
     }
 
-    let completed = global_state.files_completed.load(Ordering::Relaxed);
-    let total_failed = failures.len();
-    let files_copied = if completed >= total_failed { completed - total_failed } else { 0 };
+    // files_completed only counts successful deletions now.
+    let files_copied = global_state.files_completed.load(Ordering::Relaxed);
 
     EngineSummary {
         files_copied,

@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
 
 use windows::core::{Interface, PCWSTR, GUID, VARIANT};
 use windows::Win32::Foundation::{
@@ -16,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     RegisterClassW, TranslateMessage, WNDCLASSW, HWND_MESSAGE,
     WM_HOTKEY, WM_USER, GetForegroundWindow, GetClassNameW,
-    GetWindowThreadProcessId, PostMessageW,
+    GetWindowThreadProcessId, PostMessageW, GetMessageW,
     WINEVENT_OUTOFCONTEXT, EVENT_SYSTEM_FOREGROUND, MSG,
     GetGUIThreadInfo, GUITHREADINFO
 };
@@ -46,6 +45,14 @@ const PASTE_HOTKEY_ID: i32 = 1;
 const DELETE_HOTKEY_ID: i32 = 2;
 const MSG_RE_REGISTER: u32 = WM_USER + 1;
 const CSIDL_DESKTOP: i32 = 0;
+
+/// Hot-path logging is opt-in (set BETTERCOPY_DEBUG=1) so the resident daemon
+/// stays silent and avoids per-event formatting/console overhead.
+fn trace(msg: &str) {
+    if std::env::var_os("BETTERCOPY_DEBUG").is_some() {
+        println!("{}", msg);
+    }
+}
 
 thread_local! {
     static PASTE_REGISTERED: std::cell::Cell<bool> = std::cell::Cell::new(false);
@@ -340,13 +347,13 @@ fn update_hotkey_registration(hwnd: HWND, force_unregister: bool) {
             let currently_registered = reg.get();
             if eligible && !currently_registered {
                 let res = RegisterHotKey(hwnd, PASTE_HOTKEY_ID, MOD_CONTROL | MOD_SHIFT, 0x56); // 'V'
-                println!("[Trigger] Registering paste hotkey: Result={:?}", res);
+                trace(&format!("[Trigger] Registering paste hotkey: Result={:?}", res));
                 if res.is_ok() {
                     reg.set(true);
                 }
             } else if !eligible && currently_registered {
                 let res = UnregisterHotKey(hwnd, PASTE_HOTKEY_ID);
-                println!("[Trigger] Unregistering paste hotkey: Result={:?}", res);
+                trace(&format!("[Trigger] Unregistering paste hotkey: Result={:?}", res));
                 reg.set(false);
             }
         });
@@ -355,13 +362,13 @@ fn update_hotkey_registration(hwnd: HWND, force_unregister: bool) {
             let currently_registered = reg.get();
             if eligible && !currently_registered {
                 let res = RegisterHotKey(hwnd, DELETE_HOTKEY_ID, MOD_CONTROL | MOD_SHIFT, 0x2E); // VK_DELETE (0x2E)
-                println!("[Trigger] Registering delete hotkey: Result={:?}", res);
+                trace(&format!("[Trigger] Registering delete hotkey: Result={:?}", res));
                 if res.is_ok() {
                     reg.set(true);
                 }
             } else if !eligible && currently_registered {
                 let res = UnregisterHotKey(hwnd, DELETE_HOTKEY_ID);
-                println!("[Trigger] Unregistering delete hotkey: Result={:?}", res);
+                trace(&format!("[Trigger] Unregistering delete hotkey: Result={:?}", res));
                 reg.set(false);
             }
         });
@@ -457,7 +464,7 @@ unsafe extern "system" fn win_event_proc(
                     let mut class_name = [0u16; 256];
                     let len = GetClassNameW(fg, &mut class_name);
                     let class_str = String::from_utf16_lossy(&class_name[..len as usize]);
-                    println!("[Trigger] Focus shifted to window class: {}", class_str);
+                    trace(&format!("[Trigger] Focus shifted to window class: {}", class_str));
                     update_hotkey_registration(hwnd, false);
                 }
             });
@@ -476,11 +483,11 @@ unsafe extern "system" fn trigger_window_proc(
         unsafe {
             match msg {
                 WM_HOTKEY => {
-                    println!("[Trigger] WM_HOTKEY message received by window!");
+                    trace("[Trigger] WM_HOTKEY message received by window!");
                     let hotkey_id = wparam.0 as i32;
                     let fg = GetForegroundWindow();
                     if check_rename_box_focus(fg) {
-                        println!("[Trigger] Focus is inside a rename/edit box, replaying native keys.");
+                        trace("[Trigger] Focus is inside a rename/edit box, replaying native keys.");
                         replay_hotkey(hwnd, hotkey_id);
                     } else {
                         if let Some(cb_mutex) = TRIGGER_CALLBACK.get() {
@@ -520,8 +527,7 @@ impl HotkeyTrigger {
         F: Fn(HotkeyEvent) + Send + Sync + 'static,
     {
         let exit_flag = Arc::new(AtomicBool::new(false));
-        let exit_flag_clone = exit_flag.clone();
-        
+
         let (hwnd_tx, hwnd_rx) = std::sync::mpsc::channel();
         
         // Wrap the user-facing callback to resolve clipboard or selection upon trigger
@@ -615,25 +621,13 @@ impl HotkeyTrigger {
                 // Initialize hotkey state based on current focus
                 update_hotkey_registration(hwnd, false);
                 
+                // Blocking message pump: GetMessageW sleeps in-kernel until a message
+                // arrives (zero idle CPU, unlike the previous 10ms polling loop).
+                // Drop posts WM_QUIT which makes GetMessageW return FALSE and exit.
                 let mut msg = MSG::default();
-                while !exit_flag_clone.load(Ordering::Relaxed) {
-                    let has_msg = windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
-                        &mut msg,
-                        HWND::default(),
-                        0,
-                        0,
-                        windows::Win32::UI::WindowsAndMessaging::PM_REMOVE
-                    );
-                    
-                    if has_msg.as_bool() {
-                        if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
-                            break;
-                        }
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    } else {
-                        thread::sleep(Duration::from_millis(10));
-                    }
+                while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
                 
                 // Cleanup

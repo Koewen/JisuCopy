@@ -94,7 +94,10 @@ fn walk_dir(
         let file_name = entry.file_name();
         let dest_path = dest_dir.join(&file_name);
 
-        let metadata = fs::symlink_metadata(&src_path)?;
+        // DirEntry::metadata() reuses the FindFirstFileW data already fetched by
+        // read_dir (no extra syscall) and does not traverse symlinks on Windows,
+        // which is exactly the symlink_metadata semantics we need.
+        let metadata = entry.metadata()?;
         let file_attr = metadata.file_attributes();
         
         // Skip reparse points (junction loops, symlinks) and log them
@@ -289,7 +292,8 @@ fn walk_dir_for_delete(
         }
         let entry = entry?;
         let path = ensure_long_path(&entry.path());
-        let metadata = fs::symlink_metadata(&path)?;
+        // Same as walk_dir: reuse enumeration data instead of an extra stat syscall.
+        let metadata = entry.metadata()?;
         
         let file_attr = metadata.file_attributes();
         if (file_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {

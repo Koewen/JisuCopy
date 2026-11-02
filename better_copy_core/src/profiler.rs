@@ -353,6 +353,37 @@ pub fn profile_device(path: &Path) -> DeviceProfile {
     }
 }
 
+/// Returns the volume serial number of the volume containing `path`.
+/// This is the correct identity for "same volume" move-rename decisions
+/// (physical device numbers cannot distinguish partitions on one disk).
+pub fn get_volume_serial(path: &Path) -> Option<u32> {
+    let mut volume_path = get_volume_path(path)?;
+    // GetVolumeInformationW requires a root path like "C:\" plus null terminator
+    if volume_path.last() != Some(&92) {
+        volume_path.push(92); // '\\'
+    }
+    volume_path.push(0);
+
+    let mut serial = 0u32;
+    unsafe {
+        let res = windows::Win32::Storage::FileSystem::GetVolumeInformationW(
+            PCWSTR(volume_path.as_ptr()),
+            None,
+            None,
+            Some(&mut serial),
+            None,
+            None,
+            None,
+            0,
+        );
+        if res.is_ok() {
+            Some(serial)
+        } else {
+            None
+        }
+    }
+}
+
 /// Helper to get the free disk space of a volume (returns bytes)
 pub fn get_disk_free_space(volume_path: &[u16]) -> Option<u64> {
     unsafe {
