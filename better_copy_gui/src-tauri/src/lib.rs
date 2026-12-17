@@ -23,6 +23,7 @@ struct ProgressPayload {
     eta_seconds: f64,
     total_files: usize,
     total_bytes: u64,
+    current_file: String,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -234,12 +235,12 @@ pub fn run() {
                       let last_bytes = AtomicU64::new(0);
                       let last_files = std::sync::atomic::AtomicUsize::new(0);
                       
-                      let progress_cb = Box::new(move |completed_files, completed_bytes| {
+                      let progress_cb = Box::new(move |completed_files: usize, completed_bytes: u64, current_file: &str| {
                           let now = Instant::now();
                           let mut last_up = last_update.lock().unwrap();
                           let elapsed_since_update = now.duration_since(*last_up);
                           
-                          if elapsed_since_update >= Duration::from_millis(250) {
+                          if elapsed_since_update >= Duration::from_millis(100) {
                               let total_elapsed = now.duration_since(start_time);
                               
                               let (speed, eta) = if total_bytes > 0 {
@@ -316,6 +317,7 @@ pub fn run() {
                                   eta_seconds: eta,
                                   total_files,
                                   total_bytes,
+                                  current_file: current_file.to_string(),
                               });
                           }
                       });
@@ -436,12 +438,12 @@ pub fn run() {
                       let last_update = Mutex::new(Instant::now());
                       let last_files = std::sync::atomic::AtomicUsize::new(0);
                       
-                      let progress_cb = Box::new(move |completed_files, _completed_bytes| {
+                      let progress_cb = Box::new(move |completed_files: usize, _completed_bytes: u64, current_file: &str| {
                           let now = Instant::now();
                           let mut last_up = last_update.lock().unwrap();
                           let elapsed_since_update = now.duration_since(*last_up);
                           
-                          if elapsed_since_update >= Duration::from_millis(250) {
+                          if elapsed_since_update >= Duration::from_millis(100) {
                               let total_elapsed = now.duration_since(start_time);
                               let prev_files = last_files.load(Ordering::Relaxed);
                               let delta_files = completed_files - prev_files;
@@ -491,6 +493,7 @@ pub fn run() {
                                   eta_seconds: eta,
                                   total_files,
                                   total_bytes: total_files as u64,
+                                  current_file: current_file.to_string(),
                               });
                           }
                       });

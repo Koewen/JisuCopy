@@ -90,7 +90,9 @@ fn walk_dir(
             }
         }
         let entry = entry?;
-        let src_path = ensure_long_path(&entry.path());
+        // `src_dir` is already in extended-length (\\?\) form, so joining the enumerated
+        // file name keeps that prefix without re-normalizing the whole path per entry.
+        let src_path = entry.path();
         let file_name = entry.file_name();
         let dest_path = dest_dir.join(&file_name);
 
@@ -291,7 +293,8 @@ fn walk_dir_for_delete(
             }
         }
         let entry = entry?;
-        let path = ensure_long_path(&entry.path());
+        // Directory handed to this function is already extended-length (\\?\).
+        let path = entry.path();
         // Same as walk_dir: reuse enumeration data instead of an extra stat syscall.
         let metadata = entry.metadata()?;
         
@@ -387,6 +390,21 @@ pub fn get_file_identity(path: &Path) -> Option<(u32, u64)> {
 }
 
 pub fn is_self_copy(src: &Path, dest: &Path) -> bool {
+    // Fast lexical pre-check: unless the two paths are equal or one is nested inside
+    // the other, they cannot be the same directory, so skip all handle queries.
+    // This removes up to 4 CreateFileW calls per directory entry during the walk.
+    let src_low = src.to_string_lossy().to_lowercase();
+    let dest_low = dest.to_string_lossy().to_lowercase();
+    let nested = |a: &str, b: &str| -> bool {
+        // true when `a` equals `b` or `a` lies under `b`
+        a == b
+            || (a.starts_with(b)
+                && (b.ends_with('\\') || a.as_bytes().get(b.len()) == Some(&b'\\')))
+    };
+    if !nested(&src_low, &dest_low) && !nested(&dest_low, &src_low) {
+        return false;
+    }
+
     // 1. Compare volume serial and file index directly
     if let (Some(src_id), Some(dest_id)) = (get_file_identity(src), get_file_identity(dest)) {
         if src_id == dest_id {

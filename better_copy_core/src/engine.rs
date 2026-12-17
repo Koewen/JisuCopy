@@ -25,6 +25,10 @@ use crate::walker::build_work_list;
 const COPY_FILE_NO_BUFFERING: u32 = 0x00001000;
 const COPY_FILE_FAIL_IF_EXISTS: u32 = 0x00000001;
 
+/// Files below this size use the progress-callback-free CopyFileExW path:
+/// they finish in a single kernel call, so per-chunk callbacks are pure overhead.
+const SMALL_FILE_THRESHOLD: u64 = 1024 * 1024;
+
 /// Global progress tracking state
 pub struct ProgressState {
     pub total_files: usize,
@@ -33,6 +37,17 @@ pub struct ProgressState {
     pub bytes_completed: AtomicU64,
     pub cancel_flag: Arc<AtomicBool>,
     pub failed_files: Arc<Mutex<Vec<(PathBuf, String)>>>,
+    /// Path currently being processed by a worker (shown in the progress dialog).
+    pub current_file: Mutex<String>,
+}
+
+/// Records which file a worker is processing right now (cheap, best-effort).
+#[inline]
+fn set_current_file(state: &ProgressState, path: &Path) {
+    if let Ok(mut cur) = state.current_file.lock() {
+        cur.clear();
+        cur.push_str(&path.to_string_lossy());
+    }
 }
 
 /// Thread-local state for CopyFileExW callback
@@ -95,21 +110,38 @@ fn copy_file_win32(
         last_bytes: Cell::new(0),
     };
 
+    // Small files: no per-chunk progress callback, bytes are accounted on success.
+    let fast_small = size < SMALL_FILE_THRESHOLD;
+
     let mut attempt: u64 = 0;
     loop {
         let res = unsafe {
-            CopyFileExW(
-                PCWSTR(src_wide.as_ptr()),
-                PCWSTR(dest_wide.as_ptr()),
-                Some(copy_progress_routine),
-                Some(&file_state as *const _ as *const std::ffi::c_void),
-                None,
-                flags,
-            )
+            if fast_small {
+                CopyFileExW(
+                    PCWSTR(src_wide.as_ptr()),
+                    PCWSTR(dest_wide.as_ptr()),
+                    None,
+                    None,
+                    None,
+                    flags,
+                )
+            } else {
+                CopyFileExW(
+                    PCWSTR(src_wide.as_ptr()),
+                    PCWSTR(dest_wide.as_ptr()),
+                    Some(copy_progress_routine),
+                    Some(&file_state as *const _ as *const std::ffi::c_void),
+                    None,
+                    flags,
+                )
+            }
         };
 
         match res {
             Ok(()) => {
+                if fast_small {
+                    global_state.bytes_completed.fetch_add(size, Ordering::Relaxed);
+                }
                 global_state.files_completed.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
@@ -212,7 +244,7 @@ pub fn run_engine(
     is_move: bool,
     custom_concurrency: Option<usize>,
     cancel_flag: Arc<AtomicBool>,
-    progress_callback: Option<Box<dyn Fn(usize, u64) + Send + Sync>>,
+    progress_callback: Option<Box<dyn Fn(usize, u64, &str) + Send + Sync>>,
 ) -> EngineSummary {
     let start_time = Instant::now();
 
@@ -257,7 +289,7 @@ pub fn run_engine_with_work_list(
     is_move: bool,
     custom_concurrency: Option<usize>,
     cancel_flag: Arc<AtomicBool>,
-    progress_callback: Option<Box<dyn Fn(usize, u64) + Send + Sync>>,
+    progress_callback: Option<Box<dyn Fn(usize, u64, &str) + Send + Sync>>,
 ) -> EngineSummary {
     let start_time = Instant::now();
 
@@ -290,6 +322,7 @@ pub fn run_engine_with_work_list(
         bytes_completed: AtomicU64::new(0),
         cancel_flag: cancel_flag.clone(),
         failed_files: Arc::new(Mutex::new(Vec::new())),
+        current_file: Mutex::new(String::new()),
     });
 
     // Add preflight skipped links to failures
@@ -331,7 +364,26 @@ pub fn run_engine_with_work_list(
             dir_groups.entry(parent.to_path_buf()).or_default().push(item);
         }
     }
-    let dir_works: Vec<Vec<crate::walker::CopyItem>> = dir_groups.into_values().collect();
+    // Split oversized directory groups into fixed-size chunks so a single folder
+    // holding tens of thousands of files can still be processed by several workers
+    // in parallel (previously one directory == one work unit, leaving N-1 threads idle).
+    const SMALL_GROUP_CHUNK: usize = 256;
+    let mut dir_works: Vec<Vec<crate::walker::CopyItem>> = Vec::new();
+    for group in dir_groups.into_values() {
+        if group.len() <= SMALL_GROUP_CHUNK {
+            dir_works.push(group);
+        } else {
+            let mut iter = group.into_iter();
+            loop {
+                let chunk: Vec<crate::walker::CopyItem> = iter.by_ref().take(SMALL_GROUP_CHUNK).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                dir_works.push(chunk);
+            }
+        }
+    }
+    let dir_works: Vec<Vec<crate::walker::CopyItem>> = dir_works;
     
     let small_dirs = Arc::new(dir_works);
     let large_items = Arc::new(work_list.large_files);
@@ -395,7 +447,8 @@ pub fn run_engine_with_work_list(
                 let completed = progress_state.files_completed.load(Ordering::Relaxed);
                 let bytes = progress_state.bytes_completed.load(Ordering::Relaxed);
                 if let Some(ref cb) = progress_callback {
-                    cb(completed, bytes);
+                    let cur = progress_state.current_file.lock().map(|s| s.clone()).unwrap_or_default();
+                    cb(completed, bytes, &cur);
                 }
                 thread::sleep(Duration::from_millis(100));
             }
@@ -403,7 +456,8 @@ pub fn run_engine_with_work_list(
             let completed = progress_state.files_completed.load(Ordering::Relaxed);
             let bytes = progress_state.bytes_completed.load(Ordering::Relaxed);
             if let Some(ref cb) = progress_callback {
-                cb(completed, bytes);
+                let cur = progress_state.current_file.lock().map(|s| s.clone()).unwrap_or_default();
+                cb(completed, bytes, &cur);
             }
         });
 
@@ -414,6 +468,7 @@ pub fn run_engine_with_work_list(
                 if cancel_flag.load(Ordering::Relaxed) {
                     break;
                 }
+                set_current_file(&global_state, &item.dest_path);
                 if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &global_state) {
                     global_state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), e));
                 }
@@ -423,6 +478,7 @@ pub fn run_engine_with_work_list(
                     if cancel_flag.load(Ordering::Relaxed) {
                         break;
                     }
+                    set_current_file(&global_state, &item.dest_path);
                     if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &global_state) {
                         global_state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), e));
                     }
@@ -453,6 +509,7 @@ pub fn run_engine_with_work_list(
                             break;
                         }
                         let item = &items[current];
+                        set_current_file(&state, &item.dest_path);
                         if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &state) {
                             state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), e));
                         }
@@ -482,6 +539,7 @@ pub fn run_engine_with_work_list(
                             if c_flag.load(Ordering::Relaxed) {
                                 break;
                             }
+                            set_current_file(&state, &item.dest_path);
                             if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &state) {
                                 state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), e));
                             }
@@ -583,7 +641,7 @@ pub fn run_delete_engine(
     sources: &[PathBuf],
     concurrency: usize,
     cancel_flag: Arc<AtomicBool>,
-    progress_callback: Option<Box<dyn Fn(usize, u64) + Send + Sync + 'static>>,
+    progress_callback: Option<Box<dyn Fn(usize, u64, &str) + Send + Sync + 'static>>,
 ) -> EngineSummary {
     let start_time = Instant::now();
     
@@ -628,7 +686,7 @@ pub fn run_delete_engine_with_delete_list(
     _sources: &[PathBuf],
     concurrency: usize,
     cancel_flag: Arc<AtomicBool>,
-    progress_callback: Option<Box<dyn Fn(usize, u64) + Send + Sync + 'static>>,
+    progress_callback: Option<Box<dyn Fn(usize, u64, &str) + Send + Sync + 'static>>,
 ) -> EngineSummary {
     let start_time = Instant::now();
     
@@ -646,6 +704,7 @@ pub fn run_delete_engine_with_delete_list(
         bytes_completed: AtomicU64::new(0),
         cancel_flag: cancel_flag.clone(),
         failed_files: Arc::new(Mutex::new(Vec::new())),
+        current_file: Mutex::new(String::new()),
     });
 
     if total_files > 0 {
@@ -663,13 +722,15 @@ pub fn run_delete_engine_with_delete_list(
             while !progress_cancel.load(Ordering::Relaxed) && !done_flag_clone.load(Ordering::Relaxed) {
                 let completed = progress_state.files_completed.load(Ordering::Relaxed);
                 if let Some(ref cb) = progress_callback {
-                    cb(completed, completed as u64);
+                    let cur = progress_state.current_file.lock().map(|s| s.clone()).unwrap_or_default();
+                    cb(completed, completed as u64, &cur);
                 }
                 thread::sleep(Duration::from_millis(100));
             }
             let completed = progress_state.files_completed.load(Ordering::Relaxed);
             if let Some(ref cb) = progress_callback {
-                cb(completed, completed as u64);
+                let cur = progress_state.current_file.lock().map(|s| s.clone()).unwrap_or_default();
+                cb(completed, completed as u64, &cur);
             }
         });
 
@@ -691,6 +752,7 @@ pub fn run_delete_engine_with_delete_list(
                         break;
                     }
                     let path = &items[current];
+                    set_current_file(&state, path);
 
                     // Entries in the delete list are files or reparse links (directories
                     // live in `dirs`). remove_file handles both; fall back to remove_dir

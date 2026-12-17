@@ -193,6 +193,19 @@ body {
   margin-top: -2px;
 }
 
+/* Currently processed file name */
+.current-file {
+  font-size: 9.5px;
+  font-weight: 400;
+  color: #9ca3af;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: -4px;
+  min-height: 12px;
+  line-height: 12px;
+}
+
 .progress-meta div,
 .progress-meta span {
   white-space: nowrap;

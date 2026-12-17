@@ -37,10 +37,18 @@
           </div>
         </div>
 
+        <!-- Linear Progress Bar -->
+        <div class="progress-bar-bg" data-tauri-drag-region>
+          <div class="progress-bar-fill" id="progress-fill" style="width: 0%;"></div>
+        </div>
+
         <!-- Speed Graph (Replaces the green bar) -->
         <div class="graph-container" data-tauri-drag-region>
-          <canvas id="speed-canvas" width="288" height="24"></canvas>
+          <canvas id="speed-canvas" width="308" height="24"></canvas>
         </div>
+
+        <!-- Currently processed file -->
+        <div class="current-file" id="current-file">—</div>
 
         <!-- Progress Metadata & Cancel Button -->
         <div class="progress-meta" data-tauri-drag-region>

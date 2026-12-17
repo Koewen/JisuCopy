@@ -11,6 +11,7 @@ let animationFrameId = null;
 let lastGraphUpdateTime = 0;
 let currentPercent = 0;
 let isDelete = false;
+let hideTimer = null;
 
 // HTML escaping helper to prevent XSS
 function escapeHtml(str) {
@@ -267,6 +268,19 @@ listen('copy-start', (event) => {
   document.getElementById('progress-percent').innerText = '0%';
   document.getElementById('status-msg').innerText = 'Initializing...';
   document.getElementById('cancel-btn').style.display = 'inline-block';
+
+  // Cancel a pending auto-hide from a previous job, reset progress bar & current file
+  if (hideTimer) {
+    clearTimeout(hideTimer);
+    hideTimer = null;
+  }
+  const fill = document.getElementById('progress-fill');
+  if (fill) fill.style.width = '0%';
+  const curFile = document.getElementById('current-file');
+  if (curFile) {
+    curFile.innerText = '—';
+    curFile.title = '';
+  }
   
   // Update active transfer rows
   const jobsList = document.getElementById('jobs-list');
@@ -294,7 +308,7 @@ listen('copy-start', (event) => {
 });
 
 listen('copy-progress', (event) => {
-  const { files_completed, bytes_completed, speed_mbps, eta_seconds, total_files, total_bytes } = event.payload;
+  const { files_completed, bytes_completed, speed_mbps, eta_seconds, total_files, total_bytes, current_file } = event.payload;
   
   // Hide preparing loader, show main dashboard
   document.getElementById('preparing-view').style.display = 'none';
@@ -322,6 +336,15 @@ listen('copy-progress', (event) => {
     ? Math.round((bytes_completed / total_bytes) * 100) 
     : (total_files > 0 ? Math.round((files_completed / total_files) * 100) : 0);
   document.getElementById('progress-percent').innerText = `${percent}%`;
+
+  const fill = document.getElementById('progress-fill');
+  if (fill) fill.style.width = `${percent}%`;
+
+  const curEl = document.getElementById('current-file');
+  if (curEl && current_file) {
+    curEl.innerText = getBasename(current_file);
+    curEl.title = current_file;
+  }
   
   if (isCountBased) {
     document.getElementById('progress-bytes').innerText = `${files_completed.toLocaleString()} / ${total_files.toLocaleString()} files`;
@@ -363,7 +386,8 @@ listen('copy-complete', (event) => {
   } else if (was_cancelled) {
     document.getElementById('status-msg').innerText = 'Cancelled';
     document.getElementById('cancel-btn').style.display = 'none';
-    setTimeout(async () => {
+    hideTimer = setTimeout(async () => {
+      hideTimer = null;
       try {
         await appWindow.hide();
       } catch (e) {
@@ -374,7 +398,10 @@ listen('copy-complete', (event) => {
     document.getElementById('status-msg').innerText = 'Done';
     document.getElementById('cancel-btn').style.display = 'none';
     document.getElementById('progress-percent').innerText = '100%';
-    setTimeout(async () => {
+    const fill = document.getElementById('progress-fill');
+    if (fill) fill.style.width = '100%';
+    hideTimer = setTimeout(async () => {
+      hideTimer = null;
       try {
         await appWindow.hide();
       } catch (e) {
