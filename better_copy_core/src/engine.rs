@@ -20,7 +20,7 @@ use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_S
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 use crate::profiler::{get_volume_serial, profile_device, DeviceClass, DeviceProfile};
-use crate::walker::build_work_list;
+use crate::walker::{build_work_list, ensure_long_path};
 
 /// Win32 复制标志：不使用系统缓存（绕过页缓存，避免污染其他程序的内存与缓存）
 const COPY_FILE_NO_BUFFERING: u32 = 0x00001000;
@@ -528,6 +528,59 @@ pub fn run_engine_with_work_list(
     let concurrency = custom_concurrency.unwrap_or(plan.concurrency).max(1);
     let dest_class = plan.dest_class;
 
+    // 判断移动操作是否满足“同卷直接改名”条件。
+    // 这里用卷序列号而不是物理磁盘编号：同一物理盘上的两个分区共享物理盘编号，
+    // 但属于不同卷，无法直接改名。保留 MOVEFILE_COPY_ALLOWED 作为兜底。
+    let is_same_volume = if is_move && !sources.is_empty() {
+        let dest_serial = get_volume_serial(dest);
+        dest_serial.is_some() && sources.iter().all(|s| get_volume_serial(s) == dest_serial)
+    } else {
+        false
+    };
+
+    // 同卷整目录快速路径：只有一个目录源、无冲突、无跳过链接且目标目录不存在时，
+    // 直接对整个目录做一次改名，耗时与目录内文件数量无关（O(1)），
+    // 不再逐个文件改名、逐个删除源目录。
+    if is_move
+        && is_same_volume
+        && sources.len() == 1
+        && work_list.conflicts.is_empty()
+        && work_list.skipped_links.is_empty()
+    {
+        let src_root = ensure_long_path(&sources[0]);
+        let src_is_dir = fs::symlink_metadata(&src_root)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        if src_is_dir {
+            if let Some(root_dir) = work_list.dirs.iter().find(|d| d.src_path == src_root) {
+                let dest_root = &root_dir.dest_path;
+                if fs::symlink_metadata(dest_root).is_err() {
+                    let res = unsafe {
+                        MoveFileExW(
+                            PCWSTR(root_dir.src_wide.as_ptr()),
+                            PCWSTR(root_dir.dest_wide.as_ptr()),
+                            MOVEFILE_WRITE_THROUGH,
+                        )
+                    };
+                    if res.is_ok() {
+                        let _ = clear_clipboard();
+                        unsafe {
+                            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+                        }
+                        return EngineSummary {
+                            files_copied: work_list.total_files,
+                            bytes_copied: work_list.total_bytes,
+                            elapsed: start_time.elapsed(),
+                            failures: Vec::new(),
+                            was_cancelled: false,
+                        };
+                    }
+                    // 改名失败（例如目标被占用）：回退到逐文件移动流程
+                }
+            }
+        }
+    }
+
     // 确保目标根目录存在
     if let Err(e) = fs::create_dir_all(dest) {
         unsafe {
@@ -561,27 +614,23 @@ pub fn run_engine_with_work_list(
     }
 
     // 第一步：按原目录结构重建目标文件夹
+    // 工作列表按先父后子的顺序生成，父目录已存在，优先用单层 create_dir 避免 create_dir_all 逐级重复解析路径。
     for dir in &work_list.dirs {
         if cancel_flag.load(Ordering::Relaxed) {
             break;
         }
-        if let Err(e) = fs::create_dir_all(&dir.dest_path) {
+        let created = match fs::create_dir(&dir.dest_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => fs::create_dir_all(&dir.dest_path),
+        };
+        if let Err(e) = created {
             global_state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((
                 dir.src_path.clone(),
                 format!("创建目录 {} 失败：{}", dir.dest_path.display(), e),
             ));
         }
     }
-
-    // 判断移动操作是否满足“同卷直接改名”条件。
-    // 这里用卷序列号而不是物理磁盘编号：同一物理盘上的两个分区共享物理盘编号，
-    // 但属于不同卷，无法直接改名。保留 MOVEFILE_COPY_ALLOWED 作为兜底。
-    let is_same_volume = if is_move && !sources.is_empty() {
-        let dest_serial = get_volume_serial(dest);
-        dest_serial.is_some() && sources.iter().all(|s| get_volume_serial(s) == dest_serial)
-    } else {
-        false
-    };
 
     // 按目标父目录把文件分组，避免多个线程同时争抢同一个 NTFS 目录索引锁
     let mut dir_groups: HashMap<PathBuf, Vec<crate::walker::CopyItem>> = HashMap::new();
@@ -809,37 +858,26 @@ pub fn run_engine_with_work_list(
     if is_move && !was_cancelled {
         // 删除所有源文件（同卷直接改名的情况除外）
         if !is_same_volume {
+            // 复制失败的文件已记录在失败列表中，这里直接跳过它们，其余文件均为复制成功，
+            // 无需再逐文件查询目标元数据核对大小，省去每个文件一次 stat 系统调用。
+            let failed_src: std::collections::HashSet<PathBuf> =
+                failures.iter().map(|(p, _)| p.clone()).collect();
             for dir in small_dirs.iter() {
                 for file in dir {
-                    // 校验目标文件存在且大小一致，确认复制成功后才删除源文件
-                    let mut success = false;
-                    if let Ok(dest_meta) = fs::metadata(&file.dest_path) {
-                        if dest_meta.len() == file.size {
-                            success = true;
-                        }
+                    if failed_src.contains(&file.src_path) {
+                        continue;
                     }
-                    if success {
-                        if let Err(e) = fs::remove_file(&file.src_path) {
-                            failures.push((file.src_path.clone(), format!("移动后清理源文件失败：{}", e)));
-                        }
-                    } else {
-                        failures.push((file.src_path.clone(), "移动校验失败：目标文件缺失或大小不一致".to_string()));
+                    if let Err(e) = fs::remove_file(&file.src_path) {
+                        failures.push((file.src_path.clone(), format!("移动后清理源文件失败：{}", e)));
                     }
                 }
             }
             for file in large_items.iter() {
-                let mut success = false;
-                if let Ok(dest_meta) = fs::metadata(&file.dest_path) {
-                    if dest_meta.len() == file.size {
-                        success = true;
-                    }
+                if failed_src.contains(&file.src_path) {
+                    continue;
                 }
-                if success {
-                    if let Err(e) = fs::remove_file(&file.src_path) {
-                        failures.push((file.src_path.clone(), format!("移动后清理源文件失败：{}", e)));
-                    }
-                } else {
-                    failures.push((file.src_path.clone(), "移动校验失败：目标文件缺失或大小不一致".to_string()));
+                if let Err(e) = fs::remove_file(&file.src_path) {
+                    failures.push((file.src_path.clone(), format!("移动后清理源文件失败：{}", e)));
                 }
             }
         }

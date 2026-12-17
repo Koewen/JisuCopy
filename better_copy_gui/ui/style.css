@@ -272,12 +272,28 @@ html[data-glass="native"] .window-content {
 }
 
 .progress-bar-fill {
+  position: relative;
   height: 100%;
   width: 0%;
   border-radius: 3px;
   background: linear-gradient(90deg, var(--accent-start), var(--accent-end));
   box-shadow: 0 0 6px var(--glow);
-  transition: width 0.15s linear;
+  transition: width 0.18s ease-out;
+  overflow: hidden;
+}
+
+/* 进度条上缓缓滑过的高光带，让传输过程更有动感 */
+.progress-bar-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 20%, rgba(255, 255, 255, 0.45) 50%, transparent 80%);
+  transform: translateX(-100%);
+  animation: progress-sheen 1.8s linear infinite;
+}
+
+@keyframes progress-sheen {
+  to { transform: translateX(100%); }
 }
 
 /* 速度曲线 */
@@ -342,6 +358,16 @@ html[data-glass="native"] .window-content {
   line-height: 1.3;
   color: var(--text-mute);
   white-space: nowrap;
+  transition: color 0.2s ease;
+}
+
+#status-msg.done {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+#status-msg.warn {
+  color: var(--warn-text);
 }
 
 /* 调度策略标注行 */
@@ -374,32 +400,9 @@ html[data-glass="native"] .window-content {
   background: var(--btn-bg-hover);
 }
 
-/* 设置齿轮按钮：紧凑的图标按钮，打开设置窗口 */
-.gear-btn {
-  flex: none;
-  width: 22px;
-  height: 22px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  font-size: 13px;
-  line-height: 1;
-  color: var(--btn-text);
-  background: var(--btn-bg);
-  border: 1px solid var(--btn-border);
-  border-radius: 5px;
-  cursor: pointer;
-  transition: background 0.15s ease, transform 0.25s ease;
-}
-
-.gear-btn:hover {
-  background: var(--btn-bg-hover);
-  transform: rotate(45deg);
-}
-
-.gear-btn:active {
-  transform: rotate(45deg) scale(0.92);
+.mini-cancel-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 /* 活动任务列表（备用） */
