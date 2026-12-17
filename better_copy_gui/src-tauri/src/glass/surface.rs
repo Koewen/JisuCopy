@@ -7,7 +7,7 @@
 
 use super::shader::{self, GeomCache, RenderParams};
 use super::win32::*;
-use crate::settings::{parse_tint_rgb, AppState};
+use crate::settings::{parse_tint_rgb, AppState, GlassSettings};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
@@ -373,9 +373,15 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
         let mut last_ink = "";
         let mut announced_ready = false;
         let mut in_fallback = false;
+        // 缓存设置，只在版本号变化时重新读取与克隆，避免拖动时每帧分配
+        let mut cfg_solid = false;
+        let mut cfg = GlassSettings::default();
+        // 最近一次移动时间：拖动中加快轮询与出帧节奏
+        let mut last_move = Instant::now() - Duration::from_secs(5);
 
         let mut raw: Vec<[f32; 3]> = Vec::new();
         let mut blurred: Vec<[f32; 3]> = Vec::new();
+        let mut blur_tmp: Vec<[f32; 3]> = Vec::new();
         let mut frame_out: Vec<u32> = Vec::new();
 
         loop {
@@ -430,15 +436,17 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
             let gx = rect.left - margin;
             let gy = rect.top - margin;
 
-            // 读取设置快照
+            // 读取设置：版本号变化时才读取并克隆
             let version = state.version.load(Ordering::SeqCst);
-            let (render_mode, glass_cfg) = {
+            let version_changed = version != last_version;
+            if version_changed {
                 let s = state.settings.read().unwrap_or_else(|e| e.into_inner());
-                (s.render_mode.clone(), s.glass.clone())
-            };
+                cfg_solid = s.render_mode == "solid";
+                cfg = s.glass.clone();
+            }
 
             // 纯色兜底模式：隐藏玻璃层，让网页层自己画底色
-            if render_mode == "solid" {
+            if cfg_solid {
                 if shown {
                     ShowWindow(hwnd, SW_HIDE);
                     shown = false;
@@ -475,16 +483,16 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
                 dirty = true;
             }
 
-            let radius_px = (glass_cfg.radius * scale).clamp(0.0, 64.0);
+            let radius_px = (cfg.radius * scale).clamp(0.0, 64.0);
             let radius_changed = (cur_radius - radius_px).abs() > 0.01;
-            if size_changed || radius_changed || version != last_version {
-                let edge_px = (glass_cfg.edge * scale).max(1.0);
+            if size_changed || radius_changed || version_changed {
+                let edge_px = (cfg.edge * scale).max(1.0);
                 geom = Some(shader::build_geometry(
                     bw,
                     bh,
                     radius_px,
                     margin as f32,
-                    glass_cfg.shadow,
+                    cfg.shadow,
                     edge_px,
                 ));
                 cur_radius = radius_px;
@@ -501,13 +509,19 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
                     ShowWindow(hwnd, SW_SHOWNA);
                     shown = true;
                 }
+                if moved {
+                    last_move = Instant::now();
+                }
                 dirty = true;
             }
+            // 拖动/移动中保持快速轮询（约 3ms），静止后回到低频（24ms）
+            let moving = last_move.elapsed() < Duration::from_millis(300);
+            let idle_sleep_ms: u64 = if moving { 3 } else { 24 };
 
-            // 壁纸快照：低频刷新（壁纸基本静止），变化时才触发重绘
+            // 壁纸快照：低频刷新（壁纸基本静止），移动过程中推迟以免卡顿
             let now = Instant::now();
             let refresh_ms = spec.capture_ms.max(500);
-            if now.duration_since(last_refresh) >= Duration::from_millis(refresh_ms) {
+            if !moving && now.duration_since(last_refresh) >= Duration::from_millis(refresh_ms) {
                 last_refresh = now;
                 let ok = capture_wallpaper(&mut wp_slot);
                 let mut hash = 0u64;
@@ -523,11 +537,11 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
                     dirty = true;
                 } else if !dirty {
                     // 壁纸没变化：跳过重绘，保持低占用
-                    Sleep(24);
+                    Sleep(idle_sleep_ms as u32);
                     continue;
                 }
             } else if !dirty {
-                Sleep(24);
+                Sleep(idle_sleep_ms as u32);
                 continue;
             }
 
@@ -554,13 +568,8 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
             }
 
             // 模糊（半径与“模糊强度”成正比，默认只做轻微柔化以保持通透）
-            let blur_r = (glass_cfg.blur * 8.0 * scale).round() as usize;
-            if blur_r > 0 {
-                blurred = shader::box_blur(&raw, bw, bh, blur_r);
-            } else {
-                blurred.clear();
-                blurred.extend_from_slice(&raw);
-            }
+            let blur_r = (cfg.blur * 8.0 * scale).round() as usize;
+            shader::box_blur_into(&raw, bw, bh, blur_r, &mut blurred, &mut blur_tmp);
 
             // 自动文字颜色：窗口中央区域平均亮度，带滞回（>0.50 深色字，<0.42 浅色字）
             let lum = shader::average_luminance(&raw, bw, bh, margin as usize);
@@ -589,13 +598,13 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
             };
             frame_out.resize(bw * bh, 0);
             let params = RenderParams {
-                clarity: glass_cfg.clarity,
-                refract_px: glass_cfg.refract * scale,
-                edge_px: (glass_cfg.edge * scale).max(1.0),
-                dispersion: glass_cfg.dispersion,
-                highlight: glass_cfg.highlight,
-                shadow: glass_cfg.shadow,
-                tint: parse_tint_rgb(&glass_cfg.tint),
+                clarity: cfg.clarity,
+                refract_px: cfg.refract * scale,
+                edge_px: (cfg.edge * scale).max(1.0),
+                dispersion: cfg.dispersion,
+                highlight: cfg.highlight,
+                shadow: cfg.shadow,
+                tint: parse_tint_rgb(&cfg.tint),
             };
             shader::render(cache, &blurred, &params, &mut frame_out);
 
