@@ -147,14 +147,40 @@ pub fn parse_tint_rgb(s: &str) -> [f32; 3] {
 
 // ========== 共享状态 ==========
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// 单个窗口的玻璃层状态（供前端初始化时主动查询，避免首帧事件早于监听注册而丢失）
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct GlassState {
+    /// 原生玻璃已成功渲染至少一帧
+    pub ready: bool,
+    /// 已退回纯色兜底
+    pub fallback: bool,
+    /// 当前自动文字颜色："dark" / "light"
+    pub ink: String,
+}
+
 pub struct AppState {
     pub app: AppHandle,
     pub settings: RwLock<Settings>,
     /// 设置修改版本号：玻璃线程据此决定是否重绘
     pub version: AtomicU64,
+    /// 各窗口玻璃层状态（key 为主窗口/设置窗口的标签）
+    pub glass: Mutex<HashMap<String, GlassState>>,
 }
 
 impl AppState {
+    pub fn glass_update(&self, label: &str, f: impl FnOnce(&mut GlassState)) {
+        let mut map = self.glass.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(label.to_string()).or_default();
+        f(entry);
+    }
+
+    pub fn glass_state(&self, label: &str) -> GlassState {
+        let map = self.glass.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(label).cloned().unwrap_or_default()
+    }
     pub fn emit<T: Serialize + Clone>(&self, window_label: &str, event: &str, payload: T) {
         if let Some(win) = self.app.get_webview_window(window_label) {
             let _ = win.emit(event, payload);
@@ -221,6 +247,11 @@ fn merge_json(base: &mut Value, patch: &Value) {
 }
 
 // ========== Tauri 命令 ==========
+
+#[tauri::command]
+pub fn get_glass_state(state: State<'_, Arc<AppState>>, label: String) -> GlassState {
+    state.glass_state(&label)
+}
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, Arc<AppState>>) -> Settings {

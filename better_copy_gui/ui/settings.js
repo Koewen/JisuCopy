@@ -316,6 +316,20 @@ document.getElementById('reset-btn').addEventListener('click', async () => {
 });
 
 // ========== 初始化 ==========
+// 主动查询玻璃层状态，避免首帧事件早于监听注册而丢失
+async function syncGlassState() {
+  try {
+    const gs = await invoke('get_glass_state', { label: 'settings' });
+    if (gs.ready) document.documentElement.dataset.glass = 'native';
+    else if (gs.fallback) document.documentElement.dataset.glass = 'solid';
+    if (gs.ink && settings.auto_ink && settings.render_mode !== 'solid') {
+      document.documentElement.dataset.inkSet = '1';
+      document.documentElement.dataset.ink = gs.ink;
+    }
+  } catch (e) { /* 忽略 */ }
+}
+
+window.addEventListener('focus', syncGlassState);
 listen('settings-changed', (event) => {
   if (!event.payload) return;
   settings = event.payload;
@@ -345,6 +359,13 @@ listen('glass-fallback', () => {
   } catch (e) {
     console.error(e);
     document.documentElement.dataset.glass = 'solid';
+  }
+  await syncGlassState();
+  // 首帧竞争兜底：短暂重试几次
+  for (const delay of [300, 900, 2000]) {
+    setTimeout(() => {
+      if (!document.documentElement.dataset.glass) syncGlassState();
+    }, delay);
   }
   try {
     if (window.__TAURI__.app && window.__TAURI__.app.getVersion) {

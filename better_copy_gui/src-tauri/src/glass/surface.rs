@@ -198,8 +198,25 @@ fn find_target(pid: u32, title_w: &[u16]) -> HWND {
 
 // ========== 主循环 ==========
 
-fn emit_null(state: &AppState, label: &str, event: &str) {
-    state.emit::<serde_json::Value>(label, event, serde_json::Value::Null);
+fn report_fallback(state: &AppState, label: &'static str) {
+    state.glass_update(label, |g| {
+        g.fallback = true;
+        g.ready = false;
+    });
+    state.emit::<serde_json::Value>(label, "glass-fallback", serde_json::Value::Null);
+}
+
+fn report_ready(state: &AppState, label: &'static str) {
+    state.glass_update(label, |g| {
+        g.ready = true;
+        g.fallback = false;
+    });
+    state.emit::<serde_json::Value>(label, "glass-ready", serde_json::Value::Null);
+}
+
+fn report_ink(state: &AppState, label: &'static str, ink: &str) {
+    state.glass_update(label, |g| g.ink = ink.to_string());
+    state.emit(label, "glass-ink", ink.to_string());
 }
 
 unsafe fn read_raw(cap: &Dib, raw: &mut Vec<[f32; 3]>) {
@@ -253,7 +270,7 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
     unsafe {
         let hwnd = create_glass_window();
         if hwnd.is_null() {
-            emit_null(&state, spec.label, "glass-fallback");
+            report_fallback(&state, spec.label);
             return;
         }
         let pid = GetCurrentProcessId();
@@ -348,7 +365,7 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
                 if !in_fallback {
                     in_fallback = true;
                     announced_ready = false;
-                    emit_null(&state, spec.label, "glass-fallback");
+                    report_fallback(&state, spec.label);
                 }
                 Sleep(160);
                 continue;
@@ -368,7 +385,7 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
                     }
                     if !in_fallback {
                         in_fallback = true;
-                        emit_null(&state, spec.label, "glass-fallback");
+                        report_fallback(&state, spec.label);
                     }
                     Sleep(500);
                     continue;
@@ -493,7 +510,7 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
             };
             if ink != last_ink {
                 last_ink = ink;
-                state.emit(spec.label, "glass-ink", ink.to_string());
+                report_ink(&state, spec.label, ink);
             }
 
             // 5) CPU 着色
@@ -555,7 +572,7 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
                 if !in_fallback {
                     in_fallback = true;
                     announced_ready = false;
-                    emit_null(&state, spec.label, "glass-fallback");
+                    report_fallback(&state, spec.label);
                 }
                 Sleep(300);
                 continue;
@@ -566,7 +583,7 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
             }
             if !announced_ready {
                 announced_ready = true;
-                emit_null(&state, spec.label, "glass-ready");
+                report_ready(&state, spec.label);
             }
             dirty = false;
         }

@@ -540,7 +540,21 @@ resizeCanvas();
 redrawSpeedGraph();
 
 // ========== 设置与玻璃状态初始化 ==========
-listen('settings-changed', (event) => applySettings(event.payload));
+// 主动查询玻璃层状态，避免首帧事件早于监听注册而丢失
+async function syncMainGlassState() {
+  try {
+    const gs = await invoke('get_glass_state', { label: 'main' });
+    if (gs.ready) document.documentElement.dataset.glass = 'native';
+    else if (gs.fallback) document.documentElement.dataset.glass = 'solid';
+    if (gs.ink && settingsAutoInk) applyInk(gs.ink);
+  } catch (e) { /* 忽略 */ }
+}
+let settingsAutoInk = true;
+window.addEventListener('focus', syncMainGlassState);
+listen('settings-changed', (event) => {
+  applySettings(event.payload);
+  if (event.payload) settingsAutoInk = event.payload.auto_ink !== false;
+});
 listen('glass-ink', (event) => applyInk(event.payload));
 listen('glass-ready', () => {
   document.documentElement.dataset.glass = 'native';
@@ -553,10 +567,12 @@ listen('glass-fallback', () => {
 (async () => {
   try {
     const settings = await invoke('get_settings');
+    settingsAutoInk = settings.auto_ink !== false;
     applySettings(settings);
     if (settings && settings.render_mode === 'solid') {
       document.documentElement.dataset.glass = 'solid';
     }
+    await syncMainGlassState();
   } catch (e) {
     const prefersLight = window.matchMedia('(prefers-color-scheme: light)').matches;
     document.documentElement.dataset.theme = prefersLight ? 'light' : 'dark';

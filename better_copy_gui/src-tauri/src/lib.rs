@@ -146,6 +146,7 @@ pub fn run() {
     }))
     .invoke_handler(tauri::generate_handler![
         settings::get_settings,
+        settings::get_glass_state,
         settings::update_settings,
         settings::reset_settings,
         settings::open_settings,
@@ -166,6 +167,7 @@ pub fn run() {
           app: app_handle.clone(),
           settings: std::sync::RwLock::new(initial),
           version: AtomicU64::new(1),
+          glass: Mutex::new(std::collections::HashMap::new()),
       });
       app.manage(state.clone());
 
