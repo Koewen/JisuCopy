@@ -10,9 +10,9 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "BetterCopy",
-        "width": 344,
-        "height": 166,
+        "title": "极速复制",
+        "width": 384,
+        "height": 204,
         "center": true,
         "resizable": false,
         "fullscreen": false,

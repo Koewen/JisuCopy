@@ -1,23 +1,33 @@
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetDriveTypeW, GetVolumePathNameW, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+    CreateFileW, GetDriveTypeW, GetVolumePathNameW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
-// Local constants for drive type
+/// 磁盘驱动器类型：可移动介质（U 盘、存储卡等）
+const DRIVE_REMOVABLE: u32 = 2;
+/// 磁盘驱动器类型：网络驱动器
 const DRIVE_REMOTE: u32 = 4;
 
-// IOCTL and standard Windows storage API constants
+/// 设备控制码：查询卷对应的物理磁盘编号
 const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002d1080;
+/// 设备控制码：查询存储设备属性
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002d1400;
 
+/// 存储属性编号：设备基础描述
 const STORAGE_DEVICE_PROPERTY: i32 = 0;
+/// 存储属性编号：寻道开销描述（用于区分机械硬盘与固态硬盘）
 const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: i32 = 7;
+/// 属性查询类型：标准查询
 const PROPERTY_STANDARD_QUERY: i32 = 0;
 
+/// 存储设备编号结构体
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct STORAGE_DEVICE_NUMBER {
@@ -26,6 +36,7 @@ pub struct STORAGE_DEVICE_NUMBER {
     pub partition_number: u32,
 }
 
+/// 存储属性查询结构体
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct STORAGE_PROPERTY_QUERY {
@@ -34,6 +45,7 @@ pub struct STORAGE_PROPERTY_QUERY {
     pub additional_parameters: [u8; 1],
 }
 
+/// 寻道开销描述符：incurs_seek_penalty 为 1 表示机械硬盘
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DEVICE_SEEK_PENALTY_DESCRIPTOR {
@@ -42,6 +54,7 @@ pub struct DEVICE_SEEK_PENALTY_DESCRIPTOR {
     pub incurs_seek_penalty: u8,
 }
 
+/// 存储设备描述符：包含总线类型、是否支持命令队列等信息
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct STORAGE_DEVICE_DESCRIPTOR {
@@ -59,25 +72,42 @@ pub struct STORAGE_DEVICE_DESCRIPTOR {
     pub raw_properties_length: u32,
 }
 
+/// 设备类别：决定并发策略与读写方式
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceClass {
-    SsdNvme,      // Internal SSD/NVMe or UASP USB
-    Unknown,      // Device didn't report clearly
-    BotUsb,       // BOT USB or standard flash drive
-    Hdd,          // Seek penalty detected
+    /// 内置固态硬盘、NVMe 或支持 UASP 的 USB 固态硬盘
+    SsdNvme,
+    /// 无法明确判定的设备（按保守策略处理）
+    Unknown,
+    /// 传统 USB 大容量存储（BOT 协议或可移动介质）
+    BotUsb,
+    /// 机械硬盘（检测到寻道开销）
+    Hdd,
 }
 
 impl DeviceClass {
+    /// 各类设备的默认并发线程数
     pub fn default_concurrency(&self) -> usize {
         match self {
-            DeviceClass::SsdNvme => 16,
-            DeviceClass::Unknown => 16,
+            DeviceClass::SsdNvme => 8,
             DeviceClass::BotUsb => 2,
             DeviceClass::Hdd => 1,
+            DeviceClass::Unknown => 4,
         }
+    }
+
+    /// 是否为机械硬盘
+    pub fn is_hdd(&self) -> bool {
+        matches!(self, DeviceClass::Hdd)
+    }
+
+    /// 是否为 USB 存储设备
+    pub fn is_usb(&self) -> bool {
+        matches!(self, DeviceClass::BotUsb)
     }
 }
 
+/// 卷对应的设备画像
 #[derive(Debug, Clone)]
 pub struct DeviceProfile {
     pub class: DeviceClass,
@@ -87,7 +117,13 @@ pub struct DeviceProfile {
     pub description: String,
 }
 
-/// Helper to get the volume path for a given file/dir path.
+/// 设备画像缓存：按卷路径缓存探测结果，避免每次任务重复查询
+fn profile_cache() -> &'static Mutex<HashMap<String, DeviceProfile>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, DeviceProfile>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 获取路径所在卷的根路径（例如 D:\）
 pub fn get_volume_path(path: &Path) -> Option<Vec<u16>> {
     let path_str = path.to_string_lossy();
     let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
@@ -108,7 +144,7 @@ pub fn get_volume_path(path: &Path) -> Option<Vec<u16>> {
     }
 }
 
-/// Strip trailing backslash and format properly for opening volume (e.g. C:\ -> \\.\C:)
+/// 去掉卷路径末尾的反斜杠并转换为设备路径（例如 C:\ -> \\.\C:）
 fn make_volume_device_path(volume_path: &[u16]) -> Vec<u16> {
     let mut s = String::from_utf16_lossy(volume_path);
     if s.ends_with('\\') {
@@ -120,13 +156,12 @@ fn make_volume_device_path(volume_path: &[u16]) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Opens a handle to the volume. Passing 0 for desired access allows querying device IOCTLs
-/// without admin privileges.
+/// 打开卷句柄。传入 0 作为访问权限即可查询设备控制码，不需要管理员权限。
 fn open_volume(device_path: &[u16]) -> Option<HANDLE> {
     unsafe {
         let handle = CreateFileW(
             PCWSTR(device_path.as_ptr()),
-            0, // No specific access needed for querying device properties
+            0, // 查询设备属性不需要具体访问权限
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
@@ -145,6 +180,7 @@ fn open_volume(device_path: &[u16]) -> Option<HANDLE> {
     }
 }
 
+/// 探测路径所在卷的设备类型（带缓存）。
 pub fn profile_device(path: &Path) -> DeviceProfile {
     let volume_path_wide = match get_volume_path(path) {
         Some(vp) => vp,
@@ -154,15 +190,33 @@ pub fn profile_device(path: &Path) -> DeviceProfile {
                 physical_device_number: None,
                 concurrency: DeviceClass::Unknown.default_concurrency(),
                 is_remote: false,
-                description: "Unknown volume path".to_string(),
+                description: "未知卷路径".to_string(),
             };
         }
     };
 
-    // Ensure we have a null-terminated wide string for GetDriveTypeW
-    let mut volume_path_with_null = volume_path_wide.clone();
+    // 先查缓存，同一卷只探测一次
+    let cache_key = String::from_utf16_lossy(&volume_path_wide).to_lowercase();
+    if let Ok(guard) = profile_cache().lock() {
+        if let Some(cached) = guard.get(&cache_key) {
+            return cached.clone();
+        }
+    }
+
+    let profile = detect_device(&volume_path_wide);
+
+    if let Ok(mut guard) = profile_cache().lock() {
+        guard.insert(cache_key, profile.clone());
+    }
+    profile
+}
+
+/// 真正执行设备探测的逻辑：读取驱动器类型、寻道开销、总线类型与命令队列。
+fn detect_device(volume_path_wide: &[u16]) -> DeviceProfile {
+    // 补齐末尾反斜杠与空终止符，供 GetDriveTypeW 使用
+    let mut volume_path_with_null = volume_path_wide.to_vec();
     if !volume_path_with_null.ends_with(&[92]) && !volume_path_with_null.ends_with(&[0]) {
-        volume_path_with_null.push(92); // Add trailing backslash ('\')
+        volume_path_with_null.push(92); // 追加末尾反斜杠 '\'
     }
     volume_path_with_null.push(0);
 
@@ -171,28 +225,37 @@ pub fn profile_device(path: &Path) -> DeviceProfile {
         return DeviceProfile {
             class: DeviceClass::Unknown,
             physical_device_number: None,
-            concurrency: 2, // Network copies defaults to low concurrency to prevent network congestion
+            concurrency: 2, // 网络复制使用低并发，避免拥塞
             is_remote: true,
-            description: "Remote network drive".to_string(),
+            description: "网络驱动器".to_string(),
+        };
+    }
+    if drive_type == DRIVE_REMOVABLE {
+        return DeviceProfile {
+            class: DeviceClass::BotUsb,
+            physical_device_number: None,
+            concurrency: DeviceClass::BotUsb.default_concurrency(),
+            is_remote: false,
+            description: "可移动存储设备（U 盘/存储卡等）".to_string(),
         };
     }
 
-    let device_path = make_volume_device_path(&volume_path_wide);
+    let device_path = make_volume_device_path(volume_path_wide);
     let handle = match open_volume(&device_path) {
         Some(h) => h,
         None => {
-            // Fallback for inaccessible local volumes
+            // 无法打开卷时按未知设备保守处理
             return DeviceProfile {
                 class: DeviceClass::Unknown,
                 physical_device_number: None,
                 concurrency: DeviceClass::Unknown.default_concurrency(),
                 is_remote: false,
-                description: format!("Local drive (failed to open volume {})", String::from_utf16_lossy(&device_path)),
+                description: "本地驱动器（无法打开卷）".to_string(),
             };
         }
     };
 
-    // 1. Get physical device number
+    // 第一步：获取物理磁盘编号，用于判断源盘和目标盘是否在同一块物理盘上
     let mut device_number: Option<u32> = None;
     let mut sdn = STORAGE_DEVICE_NUMBER {
         device_type: 0,
@@ -216,7 +279,7 @@ pub fn profile_device(path: &Path) -> DeviceProfile {
         }
     }
 
-    // 2. Query seek penalty (HDD vs SSD)
+    // 第二步：查询寻道开销，区分机械硬盘与固态硬盘
     let mut incurs_seek_penalty = None;
     let query_seek = STORAGE_PROPERTY_QUERY {
         property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY,
@@ -244,7 +307,7 @@ pub fn profile_device(path: &Path) -> DeviceProfile {
         }
     }
 
-    // 3. Query bus type and queuing (UASP vs BOT)
+    // 第三步：查询总线类型与是否支持命令队列（区分 UASP 与 BOT）
     let mut bus_type = None;
     let mut command_queuing = None;
     let query_dev = STORAGE_PROPERTY_QUERY {
@@ -287,59 +350,59 @@ pub fn profile_device(path: &Path) -> DeviceProfile {
         let _ = CloseHandle(handle);
     }
 
-    // Determine device class and description
+    // 根据探测结果判定设备类别与中文描述
     let class;
     let description;
 
     match incurs_seek_penalty {
         Some(true) => {
             class = DeviceClass::Hdd;
-            description = "Spinning HDD (Seek penalty detected)".to_string();
+            description = "机械硬盘（检测到寻道开销）".to_string();
         }
         Some(false) => {
-            // Seek penalty is false -> SSD. Let's see if USB, and if UASP or BOT.
+            // 没有寻道开销即固态硬盘，再按总线类型细分
             if let Some(bus) = bus_type {
-                if bus == 7 { // BusTypeUsb
+                if bus == 7 { // 总线类型：USB
                     if command_queuing == Some(true) {
                         class = DeviceClass::SsdNvme;
-                        description = "USB SSD (UASP command queuing enabled)".to_string();
+                        description = "USB 固态硬盘（已启用 UASP 命令队列）".to_string();
                     } else {
                         class = DeviceClass::BotUsb;
-                        description = "USB Storage (BOT, command queuing disabled)".to_string();
+                        description = "USB 存储设备（BOT 协议，无命令队列）".to_string();
                     }
                 } else if bus == 17 {
                     class = DeviceClass::SsdNvme;
-                    description = "Internal NVMe SSD".to_string();
+                    description = "内置 NVMe 固态硬盘".to_string();
                 } else if bus == 11 {
                     class = DeviceClass::SsdNvme;
-                    description = "Internal SATA SSD".to_string();
+                    description = "内置 SATA 固态硬盘".to_string();
                 } else {
                     class = DeviceClass::SsdNvme;
-                    description = format!("SSD (Bus type {})", bus);
+                    description = format!("固态硬盘（总线类型 {}）", bus);
                 }
             } else {
                 class = DeviceClass::SsdNvme;
-                description = "SSD (Seek penalty false, unknown bus)".to_string();
+                description = "固态硬盘（无寻道开销，总线类型未知）".to_string();
             }
         }
         None => {
-            // Seek penalty could not be determined. Let's see if we have bus type.
+            // 寻道开销未知时，根据总线类型判断，否则归为未知设备
             if let Some(bus) = bus_type {
                 if bus == 7 {
                     if command_queuing == Some(true) {
                         class = DeviceClass::SsdNvme;
-                        description = "USB SSD (UASP, seek penalty unknown)".to_string();
+                        description = "USB 固态硬盘（UASP，寻道开销未知）".to_string();
                     } else {
                         class = DeviceClass::BotUsb;
-                        description = "USB Storage (BOT, seek penalty unknown)".to_string();
+                        description = "USB 存储设备（BOT，寻道开销未知）".to_string();
                     }
                 } else {
                     class = DeviceClass::Unknown;
-                    description = format!("Local Drive (Bus type {}, seek penalty unknown)", bus);
+                    description = format!("本地驱动器（总线类型 {}，寻道开销未知）", bus);
                 }
             } else {
                 class = DeviceClass::Unknown;
-                description = "Local Drive (Seek penalty and bus type unknown)".to_string();
+                description = "本地驱动器（寻道开销与总线类型均未知）".to_string();
             }
         }
     }
@@ -353,20 +416,20 @@ pub fn profile_device(path: &Path) -> DeviceProfile {
     }
 }
 
-/// Returns the volume serial number of the volume containing `path`.
-/// This is the correct identity for "same volume" move-rename decisions
-/// (physical device numbers cannot distinguish partitions on one disk).
+/// 返回路径所在卷的卷序列号。
+/// 判断“是否同一卷”（同卷移动可直接改名）必须用卷序列号，
+/// 因为同一块物理盘上的不同分区共享物理盘编号，但属于不同卷。
 pub fn get_volume_serial(path: &Path) -> Option<u32> {
     let mut volume_path = get_volume_path(path)?;
-    // GetVolumeInformationW requires a root path like "C:\" plus null terminator
+    // GetVolumeInformationW 需要形如 "C:\" 的根路径并带空终止符
     if volume_path.last() != Some(&92) {
-        volume_path.push(92); // '\\'
+        volume_path.push(92); // 追加反斜杠 '\'
     }
     volume_path.push(0);
 
     let mut serial = 0u32;
     unsafe {
-        // windows-0.58 signature: buffers are Option<&mut [u16]>, sizes derived from the slice
+        // windows 0.58 签名：缓冲区为 Option<&mut [u16]>，长度由切片推导
         let res = windows::Win32::Storage::FileSystem::GetVolumeInformationW(
             PCWSTR(volume_path.as_ptr()),
             None,
@@ -383,7 +446,7 @@ pub fn get_volume_serial(path: &Path) -> Option<u32> {
     }
 }
 
-/// Helper to get the free disk space of a volume (returns bytes)
+/// 获取指定卷的可用剩余空间（字节）
 pub fn get_disk_free_space(volume_path: &[u16]) -> Option<u64> {
     unsafe {
         let mut free_bytes = 0u64;
@@ -409,8 +472,7 @@ mod tests {
     fn test_profile_device() {
         let path = Path::new("C:\\");
         let profile = profile_device(path);
-        println!("profile: {:?}", profile);
+        println!("设备画像：{:?}", profile);
         assert!(!profile.description.is_empty());
     }
 }
-

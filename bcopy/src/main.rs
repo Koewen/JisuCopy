@@ -4,22 +4,24 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Instant;
 
-use better_copy_core::engine::run_engine;
+use better_copy_core::engine::{build_copy_plan, run_delete_engine, run_engine};
 
+/// 生成基准测试用的固定夹具：500 个目录，每个目录 200 个 8KB 小文件，共 10 万个文件。
 fn generate_fixture(dest: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dest)?;
-    
-    // 8 KB buffer of non-zero pseudo-random bytes to prevent compression / zero-detection optimizations
+
+    // 8KB 非零伪随机数据，避免被压缩或零检测优化影响结果
     let mut buffer = vec![0u8; 8192];
     for (i, byte) in buffer.iter_mut().enumerate() {
         *byte = ((i % 255) + 1) as u8;
     }
-    
+
     for d in 0..500 {
         let dir_path = dest.join(format!("dir_{}", d));
         fs::create_dir_all(&dir_path)?;
-        
+
         for f in 0..200 {
             let file_path = dir_path.join(format!("file_{}.bin", f));
             let mut file = File::create(&file_path)?;
@@ -29,32 +31,94 @@ fn generate_fixture(dest: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 运行一次基准测试：把测试源目录完整复制到目标目录，统计耗时与吞吐，结束后清理目标目录。
+fn run_bench(source: &Path, dest: &Path) -> i32 {
+    if !source.is_dir() {
+        eprintln!("错误：测试源目录不存在或不是目录：{}", source.display());
+        return 1;
+    }
+    if dest.exists() {
+        let non_empty = fs::read_dir(dest).map(|mut it| it.next().is_some()).unwrap_or(true);
+        if non_empty {
+            eprintln!("错误：测试目标目录已存在且不为空，请指定一个不存在的目录：{}", dest.display());
+            return 1;
+        }
+    }
+
+    let plan = build_copy_plan(&[source.to_path_buf()], dest);
+    println!("========== 基准测试 ==========");
+    println!("测试源目录：{}", source.display());
+    println!("测试目标目录：{}", dest.display());
+    println!("调度策略：{}", plan.label);
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let started = Instant::now();
+    let summary = run_engine(
+        &[source.to_path_buf()],
+        dest,
+        false,
+        None,
+        cancel_flag.clone(),
+        None,
+    );
+    let elapsed = started.elapsed();
+    let seconds = elapsed.as_secs_f64();
+    let mb = summary.bytes_copied as f64 / 1_048_576.0;
+    let throughput = if seconds > 0.0 { mb / seconds } else { 0.0 };
+
+    println!("---------- 测试结果 ----------");
+    println!("状态：{}", if summary.was_cancelled { "已取消" } else if !summary.failures.is_empty() { "失败" } else { "成功" });
+    println!("已复制文件：{} 个", summary.files_copied);
+    println!("已复制数据：{:.2} MB", mb);
+    println!("耗时：{:.3} 秒", seconds);
+    println!("平均吞吐：{:.1} MB/s", throughput);
+    if !summary.failures.is_empty() {
+        eprintln!("失败项：");
+        for (path, err) in &summary.failures {
+            eprintln!("  - {}：{}", path.display(), err);
+        }
+        return 1;
+    }
+
+    // 清理测试产生的目标目录，避免占用磁盘空间
+    let _ = run_delete_engine(&[dest.to_path_buf()], 1, cancel_flag, None);
+    println!("已清理测试目标目录。");
+    0
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
-    
-    // Check if user is generating the benchmark fixture
+
+    // 生成基准测试夹具：bcopy --gen-fixture <目录>
     if args.len() == 3 && args[1] == "--gen-fixture" {
         let dest_path = PathBuf::from(&args[2]);
-        println!("Generating 100,000 tiny-file fixture at {}...", dest_path.display());
-        let start = std::time::Instant::now();
+        println!("正在生成 10 万个小文件测试夹具：{}……", dest_path.display());
+        let start = Instant::now();
         if let Err(e) = generate_fixture(&dest_path) {
-            eprintln!("Error generating fixture: {}", e);
+            eprintln!("生成夹具失败：{}", e);
             std::process::exit(1);
         }
-        println!("Fixture generated successfully in {:?}", start.elapsed());
+        println!("夹具生成完成，耗时 {:?}", start.elapsed());
         std::process::exit(0);
     }
 
+    // 基准测试：bcopy --bench <测试源目录> <测试目标目录>
+    if args.len() == 4 && args[1] == "--bench" {
+        let code = run_bench(Path::new(&args[2]), Path::new(&args[3]));
+        std::process::exit(code);
+    }
+
     if args.len() < 3 {
-        eprintln!("Usage: bcopy [--move] <sources...> <destination>");
-        eprintln!("       bcopy --gen-fixture <directory>");
+        eprintln!("用法：bcopy [copy|move] [--threads N] <源路径...> <目标目录>");
+        eprintln!("      bcopy --gen-fixture <目录>          生成基准测试夹具");
+        eprintln!("      bcopy --bench <测试源目录> <测试目标目录>  运行基准测试并自动清理目标");
         std::process::exit(1);
     }
-    
+
     let mut is_move = false;
     let mut custom_concurrency = None;
     let mut positionals = Vec::new();
-    
+
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--move" || args[i] == "-m" {
@@ -70,7 +134,7 @@ fn main() {
         i += 1;
     }
 
-    // Parse verbs: check if first positional is "copy" or "move"
+    // 解析操作动词：第一个位置参数为 copy 或 move
     if !positionals.is_empty() {
         if positionals[0] == "copy" {
             positionals.remove(0);
@@ -79,36 +143,37 @@ fn main() {
             positionals.remove(0);
         }
     }
-    
+
     if positionals.len() < 2 {
-        eprintln!("Error: Missing source paths or destination path.");
-        eprintln!("Usage: bcopy [copy|move] [--threads N] <sources...> <destination>");
+        eprintln!("错误：缺少源路径或目标路径。");
+        eprintln!("用法：bcopy [copy|move] [--threads N] <源路径...> <目标目录>");
         std::process::exit(1);
     }
-    
+
     let dest = positionals.pop().unwrap();
     let sources: Vec<PathBuf> = positionals.into_iter().map(PathBuf::from).collect();
     let dest_path = PathBuf::from(dest);
-    
-    let profile = better_copy_core::profiler::profile_device(&dest_path);
-    let concurrency_used = custom_concurrency.unwrap_or(profile.concurrency);
-    
-    println!("Starting BetterCopy Engine...");
-    println!("Sources: {:?}", sources);
-    println!("Destination: {} (Profile: {}, Concurrency: {} threads)", dest_path.display(), profile.description, concurrency_used);
-    println!("Operation: {}", if is_move { "Move (Cut)" } else { "Copy" });
-    
+
+    let plan = build_copy_plan(&sources, &dest_path);
+    let concurrency_used = custom_concurrency.unwrap_or(plan.concurrency);
+
+    println!("正在启动复制引擎……");
+    println!("源路径：{:?}", sources);
+    println!("目标目录：{}", dest_path.display());
+    println!("调度策略：{}（实际并发：{} 线程）", plan.label, concurrency_used);
+    println!("操作类型：{}", if is_move { "移动（剪切）" } else { "复制" });
+
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    
-    // Setup graceful Ctrl+C cancellation
+
+    // 注册 Ctrl+C 优雅取消
     let c_flag = cancel_flag.clone();
     if let Err(e) = ctrlc::set_handler(move || {
-        println!("\n[Ctrl+C] Cancellation requested. Cleaning up partial transfers...");
+        println!("\n【Ctrl+C】已请求取消，正在清理未完成的传输……");
         c_flag.store(true, std::sync::atomic::Ordering::SeqCst);
     }) {
-        eprintln!("Warning: Failed to set Ctrl+C handler: {}", e);
+        eprintln!("警告：设置 Ctrl+C 处理器失败：{}", e);
     }
-    
+
     let summary = run_engine(
         &sources,
         &dest_path,
@@ -117,17 +182,17 @@ fn main() {
         cancel_flag,
         None,
     );
-    
+
     println!("\n");
-    println!("--- Transfer Summary ---");
-    println!("Status: {}", if summary.was_cancelled { "CANCELLED" } else if !summary.failures.is_empty() { "FAILED" } else { "SUCCESS" });
-    println!("Files Copied: {}", summary.files_copied);
-    println!("Bytes Copied: {} ({:.2} MB)", summary.bytes_copied, summary.bytes_copied as f64 / 1_048_576.0);
-    println!("Elapsed Time: {:?}", summary.elapsed);
+    println!("--- 传输汇总 ---");
+    println!("状态：{}", if summary.was_cancelled { "已取消" } else if !summary.failures.is_empty() { "失败" } else { "成功" });
+    println!("已复制文件：{} 个", summary.files_copied);
+    println!("已复制数据：{} 字节（{:.2} MB）", summary.bytes_copied, summary.bytes_copied as f64 / 1_048_576.0);
+    println!("耗时：{:?}", summary.elapsed);
     if !summary.failures.is_empty() {
-        eprintln!("\nFailures:");
+        eprintln!("\n失败项：");
         for (path, err) in &summary.failures {
-            eprintln!("  - {}: {}", path.display(), err);
+            eprintln!("  - {}：{}", path.display(), err);
         }
         std::process::exit(1);
     } else if summary.was_cancelled {

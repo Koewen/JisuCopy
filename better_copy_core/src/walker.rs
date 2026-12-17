@@ -11,7 +11,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 
-// Win32 file attribute for reparse point (junctions/symlinks)
+// Win32 文件属性位：重解析点（目录联接、符号链接等）
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 #[derive(Debug, Clone)]
@@ -37,15 +37,15 @@ pub struct WorkList {
     pub skipped_links: Vec<(PathBuf, String)>,
 }
 
-/// Helper to convert a path to a Windows long path format (prefixed with \\?\)
-/// to bypass the MAX_PATH (260 chars) limitation. Doesn't require path to exist.
+/// 把路径转换为 Windows 长路径格式（以 \\?\ 为前缀），
+/// 用于绕过 MAX_PATH（260 个字符）限制。该转换不要求路径实际存在。
 pub fn ensure_long_path(path: &Path) -> PathBuf {
     let path_str = path.to_string_lossy().replace('/', "\\");
     if path_str.starts_with(r"\\?\") {
         return PathBuf::from(path_str);
     }
     
-    // Resolve relative paths based on current directory
+    // 相对路径按当前工作目录解析为绝对路径
     let abs_path = if Path::new(&path_str).is_absolute() {
         PathBuf::from(&path_str)
     } else {
@@ -57,7 +57,7 @@ pub fn ensure_long_path(path: &Path) -> PathBuf {
     let abs_str = abs_path.to_string_lossy().replace('/', "\\");
     
     if abs_str.starts_with(r"\\") {
-        // UNC path: \\server\share\path -> \\?\UNC\server\share\path
+        // UNC 网络路径：\\server\share\path -> \\?\UNC\server\share\path
         let unc_part = &abs_str[2..];
         PathBuf::from(format!(r"\\?\UNC\{}", unc_part))
     } else {
@@ -65,12 +65,12 @@ pub fn ensure_long_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Helper to encode a path into wide string format including the null-terminator.
+/// 将路径编码为宽字符（UTF-16）并追加空终止符，供 Win32 接口使用。
 fn encode_wide_path(path: &Path) -> Vec<u16> {
     path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Recursively traverses a directory.
+/// 递归遍历目录，构建复制工作列表。
 fn walk_dir(
     src_dir: &Path,
     dest_dir: &Path,
@@ -80,31 +80,30 @@ fn walk_dir(
 ) -> std::io::Result<()> {
     if let Some(cancel) = cancel_flag {
         if cancel.load(Ordering::SeqCst) {
-            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Operation cancelled"));
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "操作已取消"));
         }
     }
     for entry in fs::read_dir(src_dir)? {
         if let Some(cancel) = cancel_flag {
             if cancel.load(Ordering::SeqCst) {
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Operation cancelled"));
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "操作已取消"));
             }
         }
         let entry = entry?;
-        // `src_dir` is already in extended-length (\\?\) form, so joining the enumerated
-        // file name keeps that prefix without re-normalizing the whole path per entry.
+        // `src_dir` 已经是扩展长度（\\?\）形式，直接拼接枚举出的文件名即可保留该前缀，
+        // 无需为每个条目重新规范化整条路径。
         let src_path = entry.path();
         let file_name = entry.file_name();
         let dest_path = dest_dir.join(&file_name);
 
-        // DirEntry::metadata() reuses the FindFirstFileW data already fetched by
-        // read_dir (no extra syscall) and does not traverse symlinks on Windows,
-        // which is exactly the symlink_metadata semantics we need.
+        // DirEntry::metadata() 复用 read_dir 已通过 FindFirstFileW 取回的数据（不产生额外系统调用），
+        // 且在 Windows 上不会跟随符号链接，正好等价于 symlink_metadata 的语义。
         let metadata = entry.metadata()?;
         let file_attr = metadata.file_attributes();
         
-        // Skip reparse points (junction loops, symlinks) and log them
+        // 跳过重解析点（目录联接环路、符号链接）并记录到跳过列表
         if (file_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            work_list.skipped_links.push((src_path.clone(), "Skipped symlink/junction".to_string()));
+            work_list.skipped_links.push((src_path.clone(), "已跳过符号链接或目录联接".to_string()));
             continue;
         }
 
@@ -116,7 +115,7 @@ fn walk_dir(
         let last_write_time = metadata.last_write_time();
 
         if metadata.is_dir() {
-            // Guard against recursive directory copying (e.g. copying a folder into itself)
+            // 防止递归复制目录（例如把文件夹复制到它自己内部）
             if is_self_copy(&src_path, dest_dir) {
                 continue;
             }
@@ -164,7 +163,7 @@ fn walk_dir(
     Ok(())
 }
 
-/// Builds the flat work list of directories and files partitioned into queues.
+/// 构建扁平化的工作列表：目录、小文件、大文件分别入队。
 pub fn build_work_list(
     sources: &[PathBuf],
     dest_root: &Path,
@@ -178,35 +177,35 @@ pub fn build_work_list(
     for source in sources {
         if let Some(cancel) = cancel_flag {
             if cancel.load(Ordering::SeqCst) {
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Operation cancelled"));
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "操作已取消"));
             }
         }
         let src_long = ensure_long_path(source);
         let metadata = fs::symlink_metadata(&src_long)?;
         let file_attr = metadata.file_attributes();
 
-        // Skip reparse points at root and log them
+        // 跳过位于根路径的重解析点并记录
         if (file_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            work_list.skipped_links.push((src_long.clone(), "Skipped symlink/junction at root".to_string()));
+            work_list.skipped_links.push((src_long.clone(), "已跳过根路径的符号链接或目录联接".to_string()));
             continue;
         }
 
         let file_name = match source.file_name() {
             Some(name) => name,
-            None => continue, // Skip root drive paths like C:\ which don't have a filename component
+            None => continue, // 跳过 C:\ 这类没有文件名的根路径
         };
         let mut target_dest = dest_root_long.join(file_name);
 
-        // Resolve self-copy and name collisions with already planned destinations
+        // 处理自我复制以及同名目标已存在的情况（自动追加“副本”后缀）
         let mut counter = 1;
         let mut check_dest = target_dest.clone();
         while is_self_copy(&src_long, &check_dest) || planned_dests.contains(&check_dest) {
             let stem = target_dest.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let ext = target_dest.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
             let suffix = if counter == 1 {
-                " - Copy".to_string()
+                " - 副本".to_string()
             } else {
-                format!(" - Copy ({})", counter)
+                format!(" - 副本 ({})", counter)
             };
             let new_name = format!("{}{}{}", stem, suffix, ext);
             check_dest = dest_root_long.join(new_name);
@@ -274,7 +273,7 @@ pub struct DeleteList {
     pub dirs: Vec<PathBuf>,
 }
 
-/// Recursively traverses directory for building a deletion list.
+/// 递归遍历目录，构建待删除列表。
 fn walk_dir_for_delete(
     dir: &Path,
     delete_list: &mut DeleteList,
@@ -283,24 +282,24 @@ fn walk_dir_for_delete(
 ) -> std::io::Result<()> {
     if let Some(cancel) = cancel_flag {
         if cancel.load(Ordering::SeqCst) {
-            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Operation cancelled"));
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "操作已取消"));
         }
     }
     for entry in fs::read_dir(dir)? {
         if let Some(cancel) = cancel_flag {
             if cancel.load(Ordering::SeqCst) {
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Operation cancelled"));
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "操作已取消"));
             }
         }
         let entry = entry?;
-        // Directory handed to this function is already extended-length (\\?\).
+        // 传入此函数的目录已是扩展长度路径（\\?\）。
         let path = entry.path();
-        // Same as walk_dir: reuse enumeration data instead of an extra stat syscall.
+        // 与 walk_dir 相同：复用枚举数据，避免额外的属性查询调用。
         let metadata = entry.metadata()?;
         
         let file_attr = metadata.file_attributes();
         if (file_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            // Do not traverse reparse points. Just treat them as files to delete the link itself.
+            // 不进入重解析点内部，仅将其当作文件删除链接本身。
             delete_list.files.push(path);
             if let Some(cb) = progress_callback {
                 cb(delete_list.files.len());
@@ -321,7 +320,7 @@ fn walk_dir_for_delete(
     Ok(())
 }
 
-/// Builds the flat delete list of directories and files.
+/// 构建扁平化的待删除列表：文件与目录分开存放。
 pub fn build_delete_list(
     sources: &[PathBuf],
     cancel_flag: Option<&Arc<AtomicBool>>,
@@ -332,7 +331,7 @@ pub fn build_delete_list(
     for source in sources {
         if let Some(cancel) = cancel_flag {
             if cancel.load(Ordering::SeqCst) {
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Operation cancelled"));
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "操作已取消"));
             }
         }
         let src_long = ensure_long_path(source);
@@ -390,13 +389,13 @@ pub fn get_file_identity(path: &Path) -> Option<(u32, u64)> {
 }
 
 pub fn is_self_copy(src: &Path, dest: &Path) -> bool {
-    // Fast lexical pre-check: unless the two paths are equal or one is nested inside
-    // the other, they cannot be the same directory, so skip all handle queries.
-    // This removes up to 4 CreateFileW calls per directory entry during the walk.
+    // 快速词法预检：除非两条路径相等或一条嵌套在另一条之内，
+    // 否则它们不可能是同一目录，可直接跳过全部句柄查询。
+    // 这样在遍历目录时每个条目最多可省去 4 次 CreateFileW 调用。
     let src_low = src.to_string_lossy().to_lowercase();
     let dest_low = dest.to_string_lossy().to_lowercase();
     let nested = |a: &str, b: &str| -> bool {
-        // true when `a` equals `b` or `a` lies under `b`
+        // 当 a 等于 b 或 a 位于 b 之下时返回 true
         a == b
             || (a.starts_with(b)
                 && (b.ends_with('\\') || a.as_bytes().get(b.len()) == Some(&b'\\')))
@@ -405,14 +404,14 @@ pub fn is_self_copy(src: &Path, dest: &Path) -> bool {
         return false;
     }
 
-    // 1. Compare volume serial and file index directly
+    // 1. 直接比较卷序列号与文件索引号
     if let (Some(src_id), Some(dest_id)) = (get_file_identity(src), get_file_identity(dest)) {
         if src_id == dest_id {
             return true;
         }
     }
 
-    // 2. Compare parent identities and filenames case-insensitively
+    // 2. 比较父目录标识并按大小写不敏感方式比较文件名
     if let (Some(src_parent), Some(dest_parent)) = (src.parent(), dest.parent()) {
         if let (Some(src_p_id), Some(dest_p_id)) = (get_file_identity(src_parent), get_file_identity(dest_parent)) {
             if src_p_id == dest_p_id {

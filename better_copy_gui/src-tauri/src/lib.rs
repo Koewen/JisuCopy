@@ -5,6 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{Manager, Emitter, Listener};
 
+/// 复制开始事件载荷
 #[derive(Clone, serde::Serialize)]
 struct StartPayload {
     sources: Vec<String>,
@@ -15,6 +16,7 @@ struct StartPayload {
     total_bytes: u64,
 }
 
+/// 进度更新事件载荷
 #[derive(Clone, serde::Serialize)]
 struct ProgressPayload {
     files_completed: usize,
@@ -26,6 +28,7 @@ struct ProgressPayload {
     current_file: String,
 }
 
+/// 任务结束事件载荷
 #[derive(Clone, serde::Serialize)]
 struct CompletePayload {
     files_copied: usize,
@@ -34,6 +37,7 @@ struct CompletePayload {
     was_cancelled: bool,
 }
 
+/// 后台任务队列中的任务类型
 enum Job {
     CopyMove {
         sources: Vec<PathBuf>,
@@ -45,12 +49,52 @@ enum Job {
     },
 }
 
+/// 把进度窗口放到鼠标所在显示器的右下角，保证不超出该显示器的边界。
+/// 找不到鼠标所在显示器时退回当前显示器或主显示器。
+fn position_on_active_monitor(window: &tauri::WebviewWindow) {
+    const MARGIN_RIGHT: i32 = 24;
+    const MARGIN_BOTTOM: i32 = 72; // 预留底部任务栏的高度
+    let win_size = match window.outer_size() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+
+    let monitor = window
+        .cursor_position()
+        .ok()
+        .and_then(|cursor| {
+            window.available_monitors().ok().and_then(|list| {
+                list.into_iter().find(|m| {
+                    let pos = m.position();
+                    let size = m.size();
+                    let cx = cursor.x as i32;
+                    let cy = cursor.y as i32;
+                    cx >= pos.x
+                        && cy >= pos.y
+                        && cx < pos.x + size.width as i32
+                        && cy < pos.y + size.height as i32
+                })
+            })
+        })
+        .or_else(|| window.current_monitor().ok().flatten())
+        .or_else(|| window.primary_monitor().ok().flatten());
+
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let mon_pos = monitor.position();
+    let mon_size = monitor.size();
+    let x = (mon_pos.x + mon_size.width as i32 - win_size.width as i32 - MARGIN_RIGHT).max(mon_pos.x);
+    let y = (mon_pos.y + mon_size.height as i32 - win_size.height as i32 - MARGIN_BOTTOM).max(mon_pos.y);
+    let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
     .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
         if let Some(window) = app.get_webview_window("main") {
-            let _ = window.center();
+            position_on_active_monitor(&window);
             let _ = window.show();
             let _ = window.set_focus();
         }
@@ -58,55 +102,56 @@ pub fn run() {
     .setup(|app| {
       let app_handle = app.handle().clone();
       let window = app.get_webview_window("main").unwrap();
-      
+
       #[cfg(target_os = "windows")]
       {
+          // 优先使用云母（Mica）材质，失败时退回模糊材质
           if window_vibrancy::apply_mica(&window, None).is_err() {
               let _ = window_vibrancy::apply_blur(&window, Some((15, 17, 23, 120)));
           }
       }
-      
-      // Tray icon removed (no-tray build): fully invisible daemon
 
-      // Create channel for copy jobs
+      // 已移除托盘图标（无托盘版本）：完全隐蔽的常驻进程
+
+      // 创建复制任务队列通道
       let (copy_tx, copy_rx) = std::sync::mpsc::channel::<Job>();
-      
-      // Shared cancellation flag
+
+      // 共享的取消标志
       let cancel_flag = Arc::new(AtomicBool::new(false));
       let cancel_flag_clone = cancel_flag.clone();
-      
-      // Listen for cancel event from frontend UI
+
+      // 监听前端界面发来的取消事件
       let _id = app_handle.listen("copy-cancel", move |_event| {
           cancel_flag_clone.store(true, Ordering::SeqCst);
       });
-      
-      // Listen for window hide request from frontend UI
+
+      // 监听前端界面发来的隐藏窗口请求
       let window_hide = window.clone();
       let _id_hide = app_handle.listen("window-hide-request", move |_event| {
           let _ = window_hide.hide();
       });
-      
+
       let window_worker = window.clone();
       let cancel_flag_worker = cancel_flag.clone();
-      
-      // Spawn background worker thread to process copy queue sequential execution
+
+      // 启动后台工作线程，按顺序逐个处理任务队列中的复制/删除任务
       thread::spawn(move || {
           while let Ok(job) = copy_rx.recv() {
               cancel_flag_worker.store(false, Ordering::SeqCst);
-              
+
                match job {
                   Job::CopyMove { sources, dest, is_move } => {
-                      // Emit early copy-start to show the window instantly
+                      // 提前发送开始事件，让进度窗口立即弹出
                       let _ = window_worker.emit("copy-start", StartPayload {
                           sources: sources.iter().map(|p| p.display().to_string()).collect(),
                           destination: dest.display().to_string(),
-                          description: "Analyzing files...".to_string(),
-                          concurrency: 4, // placeholder
+                          description: "正在分析文件……".to_string(),
+                          concurrency: 4, // 占位值，分析完成后会替换为实际策略
                           total_files: 0,
                           total_bytes: 0,
                       });
-                      
-                      let _ = window_worker.center();
+
+                      position_on_active_monitor(&window_worker);
                       let _ = window_worker.show();
                       let _ = window_worker.set_progress_bar(tauri::window::ProgressBarState {
                           status: Some(tauri::window::ProgressBarStatus::Normal),
@@ -124,7 +169,7 @@ pub fn run() {
                           }
                       };
 
-                      // Walk tree to build work list
+                      // 遍历目录树，构建工作列表
                       let work_list = match better_copy_core::walker::build_work_list(&sources, &dest, Some(&cancel_flag_worker), Some(&progress_cb)) {
                           Ok(wl) => wl,
                           Err(e) => {
@@ -132,17 +177,17 @@ pub fn run() {
                               let _ = window_worker.emit("copy-complete", CompletePayload {
                                   files_copied: 0,
                                   bytes_copied: 0,
-                                  failures: if is_cancelled { vec![] } else { vec![(dest.display().to_string(), format!("Failed to build work list: {}", e))] },
+                                  failures: if is_cancelled { vec![] } else { vec![(dest.display().to_string(), format!("构建工作列表失败：{}", e))] },
                                   was_cancelled: is_cancelled,
                               });
                               continue;
                           }
                       };
-                      
+
                       let total_files = work_list.total_files;
                       let _ = window_worker.emit("indexing-progress", total_files);
                       let total_bytes = work_list.total_bytes;
-                      
+
                       if cancel_flag_worker.load(Ordering::SeqCst) {
                           let _ = window_worker.emit("copy-complete", CompletePayload {
                               files_copied: 0,
@@ -153,47 +198,51 @@ pub fn run() {
                           continue;
                       }
 
-                      // Device profiling
-                      let profile = better_copy_core::profiler::profile_device(&dest);
-                      let concurrency = profile.concurrency;
-                      
-                      // Start progress window setup with actual values
+                      // 设备感知调度：同时探测源盘与目标盘，输出并发数与策略说明
+                      let plan = better_copy_core::engine::build_copy_plan(&sources, &dest);
+                      let concurrency = plan.concurrency;
+
+                      // 用实际数值重新发送开始事件
                       let _ = window_worker.emit("copy-start", StartPayload {
                           sources: sources.iter().map(|p| p.display().to_string()).collect(),
                           destination: dest.display().to_string(),
-                          description: profile.description.clone(),
+                          description: plan.label.clone(),
                           concurrency,
                           total_files,
                           total_bytes,
                       });
-                      
-                      // Preflight checks
+
+                      // 预检
                       let mut preflight_failed = false;
                       let mut preflight_errors = Vec::new();
-                      
-                      // 2. Copy-into-self check
+
+                      // 1. 检查是否把目录复制到它自己内部
                       for src in &sources {
                           if dest.starts_with(src) {
                               preflight_failed = true;
-                              preflight_errors.push((src.display().to_string(), "Cannot copy a directory inside itself.".to_string()));
+                              preflight_errors.push((src.display().to_string(), "不能把目录复制到它自己内部。".to_string()));
                           }
                       }
-                      
-                      // 3. Free space check
-                      let dest_full = match std::fs::canonicalize(&dest).or_else(|_| std::fs::create_dir_all(&dest).and_then(|_| std::fs::canonicalize(&dest))) {
-                          Ok(path) => path,
-                          Err(_) => dest.clone(),
-                      };
-                      if let Some(vp) = better_copy_core::profiler::get_volume_path(&dest_full) {
-                          if let Some(free_bytes) = better_copy_core::profiler::get_disk_free_space(&vp) {
-                              if free_bytes < total_bytes {
-                                  preflight_failed = true;
-                                  preflight_errors.push((dest.display().to_string(), format!("Insufficient disk space. Required: {:.2} GB, Available: {:.2} GB", total_bytes as f64 / 1_073_741_824.0, free_bytes as f64 / 1_073_741_824.0)));
+
+                      // 2. 目标盘剩余空间预检：复制操作要求剩余空间不小于总大小的 1.05 倍
+                      //    （移动操作中同卷改名不占空间，跨卷移动在引擎内部按实际复制处理，这里只拦截复制）
+                      if !is_move {
+                          let dest_full = match std::fs::canonicalize(&dest).or_else(|_| std::fs::create_dir_all(&dest).and_then(|_| std::fs::canonicalize(&dest))) {
+                              Ok(path) => path,
+                              Err(_) => dest.clone(),
+                          };
+                          if let Some(vp) = better_copy_core::profiler::get_volume_path(&dest_full) {
+                              if let Some(free_bytes) = better_copy_core::profiler::get_disk_free_space(&vp) {
+                                  let required = total_bytes.saturating_add(total_bytes / 20);
+                                  if free_bytes < required {
+                                      preflight_failed = true;
+                                      preflight_errors.push((dest.display().to_string(), format!("磁盘空间不足：需要 {:.2} GB，可用 {:.2} GB", required as f64 / 1_073_741_824.0, free_bytes as f64 / 1_073_741_824.0)));
+                                  }
                               }
                           }
                       }
-                      
-                      // 4. Writability probe
+
+                      // 3. 目标目录可写性探测
                       let time_num = std::time::SystemTime::now()
                           .duration_since(std::time::UNIX_EPOCH)
                           .unwrap_or_default()
@@ -201,9 +250,9 @@ pub fn run() {
                       let probe_file = dest.join(format!("better_copy_probe_{}.tmp", time_num));
                       if let Err(e) = std::fs::File::create(&probe_file).and_then(|_| std::fs::remove_file(&probe_file)) {
                           preflight_failed = true;
-                          preflight_errors.push((dest.display().to_string(), format!("Destination is not writable: {}", e)));
+                          preflight_errors.push((dest.display().to_string(), format!("目标目录不可写：{}", e)));
                       }
-                      
+
                       if preflight_failed {
                           let _ = window_worker.set_progress_bar(tauri::window::ProgressBarState {
                               status: Some(tauri::window::ProgressBarStatus::Error),
@@ -217,7 +266,7 @@ pub fn run() {
                           });
                           continue;
                       }
-                      
+
                       if cancel_flag_worker.load(Ordering::SeqCst) {
                           let _ = window_worker.emit("copy-complete", CompletePayload {
                               files_copied: 0,
@@ -228,24 +277,24 @@ pub fn run() {
                           continue;
                       }
 
-                      // Run copy engine
+                      // 启动复制引擎
                       let window_progress = window_worker.clone();
                       let start_time = Instant::now();
                       let last_update = Mutex::new(Instant::now());
                       let last_bytes = AtomicU64::new(0);
                       let last_files = std::sync::atomic::AtomicUsize::new(0);
-                      
+
                       let progress_cb = Box::new(move |completed_files: usize, completed_bytes: u64, current_file: &str| {
                           let now = Instant::now();
                           let mut last_up = last_update.lock().unwrap();
                           let elapsed_since_update = now.duration_since(*last_up);
-                          
+
                           if elapsed_since_update >= Duration::from_millis(100) {
                               let total_elapsed = now.duration_since(start_time);
-                              
+
                               let (speed, eta) = if total_bytes > 0 {
                                   let prev_bytes = last_bytes.load(Ordering::Relaxed);
-                                  let delta_bytes = completed_bytes - prev_bytes;
+                                  let delta_bytes = completed_bytes.saturating_sub(prev_bytes);
                                   let speed = if elapsed_since_update.as_secs_f64() > 0.0 {
                                       (delta_bytes as f64 / 1_048_576.0) / elapsed_since_update.as_secs_f64()
                                   } else {
@@ -270,7 +319,7 @@ pub fn run() {
                                   (speed, eta)
                               } else {
                                   let prev_files = last_files.load(Ordering::Relaxed);
-                                  let delta_files = completed_files - prev_files;
+                                  let delta_files = completed_files.saturating_sub(prev_files);
                                   let speed = if elapsed_since_update.as_secs_f64() > 0.0 {
                                       delta_files as f64 / elapsed_since_update.as_secs_f64()
                                   } else {
@@ -294,9 +343,9 @@ pub fn run() {
                                   last_files.store(completed_files, Ordering::Relaxed);
                                   (speed, eta)
                               };
-                              
+
                               *last_up = now;
-                              
+
                               let percent = if total_bytes > 0 {
                                   ((completed_bytes as f64 / total_bytes as f64) * 100.0) as u64
                               } else if total_files > 0 {
@@ -304,12 +353,12 @@ pub fn run() {
                               } else {
                                   0
                               };
-                              
+
                               let _ = window_progress.set_progress_bar(tauri::window::ProgressBarState {
                                   status: Some(tauri::window::ProgressBarStatus::Normal),
                                   progress: Some(percent),
                               });
-                              
+
                               let _ = window_progress.emit("copy-progress", ProgressPayload {
                                   files_completed: completed_files,
                                   bytes_completed: completed_bytes,
@@ -321,7 +370,7 @@ pub fn run() {
                               });
                           }
                       });
-                      
+
                       let summary = better_copy_core::engine::run_engine_with_work_list(
                           work_list,
                           &sources,
@@ -331,10 +380,10 @@ pub fn run() {
                           cancel_flag_worker.clone(),
                           Some(progress_cb),
                       );
-                      
+
                       let has_failures = !summary.failures.is_empty();
                       let was_cancelled = summary.was_cancelled;
-                      
+
                       let final_status = if was_cancelled {
                           tauri::window::ProgressBarStatus::None
                       } else if has_failures {
@@ -342,12 +391,12 @@ pub fn run() {
                       } else {
                           tauri::window::ProgressBarStatus::None
                       };
-                      
+
                       let _ = window_worker.set_progress_bar(tauri::window::ProgressBarState {
                           status: Some(final_status),
                           progress: Some(100),
                       });
-                      
+
                       let _ = window_worker.emit("copy-complete", CompletePayload {
                           files_copied: summary.files_copied,
                           bytes_copied: summary.bytes_copied,
@@ -359,18 +408,18 @@ pub fn run() {
                       if sources.is_empty() {
                           continue;
                       }
-                      
-                      // Emit early copy-start to show the window instantly
+
+                      // 提前发送开始事件，让进度窗口立即弹出
                       let _ = window_worker.emit("copy-start", StartPayload {
                           sources: sources.iter().map(|p| p.display().to_string()).collect(),
                           destination: String::new(),
-                          description: "Analyzing files...".to_string(),
-                          concurrency: 4, // placeholder
+                          description: "正在分析文件……".to_string(),
+                          concurrency: 4, // 占位值，分析完成后会替换为实际策略
                           total_files: 0,
                           total_bytes: 0,
                       });
-                      
-                      let _ = window_worker.center();
+
+                      position_on_active_monitor(&window_worker);
                       let _ = window_worker.show();
                       let _ = window_worker.set_progress_bar(tauri::window::ProgressBarState {
                           status: Some(tauri::window::ProgressBarStatus::Normal),
@@ -378,7 +427,7 @@ pub fn run() {
                       });
 
                       let first_source = &sources[0];
-                      
+
                       let last_emit = std::cell::Cell::new(Instant::now());
                       let window_clone = window_worker.clone();
                       let progress_cb = |count| {
@@ -389,8 +438,8 @@ pub fn run() {
                               last_emit.set(now);
                           }
                       };
-                      
-                      // Walk tree to build delete list
+
+                      // 遍历目录树，构建待删除列表
                       let delete_list = match better_copy_core::walker::build_delete_list(&sources, Some(&cancel_flag_worker), Some(&progress_cb)) {
                           Ok(dl) => dl,
                           Err(e) => {
@@ -398,16 +447,16 @@ pub fn run() {
                               let _ = window_worker.emit("copy-complete", CompletePayload {
                                   files_copied: 0,
                                   bytes_copied: 0,
-                                  failures: if is_cancelled { vec![] } else { vec![(first_source.display().to_string(), format!("Failed to build delete list: {}", e))] },
+                                  failures: if is_cancelled { vec![] } else { vec![(first_source.display().to_string(), format!("构建删除列表失败：{}", e))] },
                                   was_cancelled: is_cancelled,
                               });
                               continue;
                           }
                       };
-                      
+
                       let total_files = delete_list.files.len();
                       let _ = window_worker.emit("indexing-progress", total_files);
-                      
+
                       if cancel_flag_worker.load(Ordering::SeqCst) {
                           let _ = window_worker.emit("copy-complete", CompletePayload {
                               files_copied: 0,
@@ -418,78 +467,77 @@ pub fn run() {
                           continue;
                       }
 
-                      // Device profiling
-                      let profile = better_copy_core::profiler::profile_device(first_source);
-                      let concurrency = profile.concurrency;
-                      
-                      // Start progress window setup with actual values
+                      // 删除操作同样按设备类型决定并发策略
+                      let (concurrency, plan_label) = better_copy_core::engine::build_delete_plan(&sources);
+
+                      // 用实际数值重新发送开始事件
                       let _ = window_worker.emit("copy-start", StartPayload {
                           sources: sources.iter().map(|p| p.display().to_string()).collect(),
                           destination: String::new(),
-                          description: format!("Deleting selected files ({})...", profile.description),
+                          description: format!("{} · 删除", plan_label),
                           concurrency,
                           total_files,
                           total_bytes: total_files as u64,
                       });
-                      
-                      // Run delete engine
+
+                      // 启动删除引擎
                       let window_progress = window_worker.clone();
                       let start_time = Instant::now();
                       let last_update = Mutex::new(Instant::now());
                       let last_files = std::sync::atomic::AtomicUsize::new(0);
-                      
+
                       let progress_cb = Box::new(move |completed_files: usize, _completed_bytes: u64, current_file: &str| {
                           let now = Instant::now();
                           let mut last_up = last_update.lock().unwrap();
                           let elapsed_since_update = now.duration_since(*last_up);
-                          
+
                           if elapsed_since_update >= Duration::from_millis(100) {
                               let total_elapsed = now.duration_since(start_time);
                               let prev_files = last_files.load(Ordering::Relaxed);
-                              let delta_files = completed_files - prev_files;
-                              
+                              let delta_files = completed_files.saturating_sub(prev_files);
+
                               let rate = if elapsed_since_update.as_secs_f64() > 0.0 {
                                   delta_files as f64 / elapsed_since_update.as_secs_f64()
                               } else {
                                   0.0
                               };
-                              
+
                               let avg_rate = if total_elapsed.as_secs_f64() > 0.0 {
                                   completed_files as f64 / total_elapsed.as_secs_f64()
                               } else {
                                   0.0
                               };
-                              
+
                               let remaining_files = if total_files > completed_files {
                                   total_files - completed_files
                               } else {
                                   0
                               };
-                              
+
                               let eta = if avg_rate > 0.0 {
                                   remaining_files as f64 / avg_rate
                               } else {
                                   -1.0
                               };
-                              
+
                               *last_up = now;
                               last_files.store(completed_files, Ordering::Relaxed);
-                              
+
                               let percent = if total_files > 0 {
                                   ((completed_files as f64 / total_files as f64) * 100.0) as u64
                               } else {
                                   0
                               };
-                              
+
                               let _ = window_progress.set_progress_bar(tauri::window::ProgressBarState {
                                   status: Some(tauri::window::ProgressBarStatus::Normal),
                                   progress: Some(percent),
                               });
-                              
+
                               let _ = window_progress.emit("copy-progress", ProgressPayload {
                                   files_completed: completed_files,
                                   bytes_completed: completed_files as u64,
-                                  speed_mbps: rate, // Reuse speed_mbps for files/sec
+                                  speed_mbps: rate, // 删除操作用该字段表示每秒删除的文件数
                                   eta_seconds: eta,
                                   total_files,
                                   total_bytes: total_files as u64,
@@ -497,7 +545,7 @@ pub fn run() {
                               });
                           }
                       });
-                      
+
                       let summary = better_copy_core::engine::run_delete_engine_with_delete_list(
                           delete_list,
                           &sources,
@@ -505,10 +553,10 @@ pub fn run() {
                           cancel_flag_worker.clone(),
                           Some(progress_cb),
                       );
-                      
+
                       let has_failures = !summary.failures.is_empty();
                       let was_cancelled = summary.was_cancelled;
-                      
+
                       let final_status = if was_cancelled {
                           tauri::window::ProgressBarStatus::None
                       } else if has_failures {
@@ -516,12 +564,12 @@ pub fn run() {
                       } else {
                           tauri::window::ProgressBarStatus::None
                       };
-                      
+
                       let _ = window_worker.set_progress_bar(tauri::window::ProgressBarState {
                           status: Some(final_status),
                           progress: Some(100),
                       });
-                      
+
                       let _ = window_worker.emit("copy-complete", CompletePayload {
                           files_copied: summary.files_copied,
                           bytes_copied: summary.bytes_copied,
@@ -532,8 +580,8 @@ pub fn run() {
               }
           }
       });
-      
-      // Start the global hotkey focus-gated trigger loop
+
+      // 启动全局热键触发器（仅在前台为资源管理器或桌面时生效）
       let trigger = better_copy_core::trigger::HotkeyTrigger::start(move |event| {
           match event {
               better_copy_core::trigger::HotkeyEvent::Paste { clipboard, destination } => {
@@ -547,13 +595,13 @@ pub fn run() {
                   let _ = copy_tx.send(Job::Delete { sources });
               }
           }
-      }).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("Failed to start hotkey trigger: {}", e)))?;
-      
-      // Manage trigger handle lifecycle
+      }).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("启动热键触发器失败：{}", e)))?;
+
+      // 托管热键触发器句柄，随应用生命周期一起释放
       app.manage(trigger);
-      
+
       Ok(())
     })
     .run(tauri::generate_context!())
-    .expect("error while running tauri application");
+    .expect("运行 tauri 应用时出错");
 }

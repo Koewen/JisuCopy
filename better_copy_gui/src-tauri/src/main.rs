@@ -1,4 +1,4 @@
-// Prevents additional console window on Windows in release, DO NOT REMOVE!!
+// 在 Windows 发布版本中禁止额外弹出控制台窗口，请勿删除！
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {

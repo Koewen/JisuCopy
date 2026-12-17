@@ -3,24 +3,24 @@ use std::time::Duration;
 use better_copy_core::trigger::HotkeyTrigger;
 
 fn main() {
-    println!("Starting Hotkey Interceptor test...");
-    println!("Please open Windows Explorer or switch focus to the Desktop, and try pressing both:");
-    println!("  1. Ctrl+Shift+V");
-    println!("  2. Ctrl+Shift+Delete");
-    
+    println!("正在启动热键拦截测试……");
+    println!("请打开 Windows 资源管理器或切换到桌面，并尝试按下以下两组快捷键：");
+    println!("  1. Ctrl+Shift+V（粘贴复制/剪切）");
+    println!("  2. Ctrl+Shift+Delete（删除选中项）");
+
     let trigger = match HotkeyTrigger::start(|event| {
         match event {
             better_copy_core::trigger::HotkeyEvent::Paste { clipboard, destination } => {
-                println!("\n*** PASTE EVENT TRIGGERED ***");
-                println!("Sources (copied paths):");
+                println!("\n*** 已触发粘贴事件 ***");
+                println!("来源（复制的路径）：");
                 for path in clipboard.paths {
                     println!("  - {:?}", path);
                 }
-                println!("Resolved Destination: {:?}", destination);
+                println!("解析到的目标目录：{:?}", destination);
             }
             better_copy_core::trigger::HotkeyEvent::Delete { sources } => {
-                println!("\n*** DELETE EVENT TRIGGERED ***");
-                println!("Sources to delete:");
+                println!("\n*** 已触发删除事件 ***");
+                println!("待删除的路径：");
                 for path in sources {
                     println!("  - {:?}", path);
                 }
@@ -29,19 +29,19 @@ fn main() {
     }) {
         Ok(t) => t,
         Err(e) => {
-            println!("Failed to start trigger: {}", e);
+            println!("启动热键触发器失败：{}", e);
             return;
         }
     };
-    
-    println!("Monitoring... Press Ctrl+C in this terminal to exit.");
+
+    println!("正在监听……按 Ctrl+C 退出此终端。");
     for i in 1..=60 {
         thread::sleep(Duration::from_secs(1));
         if i % 10 == 0 {
-            println!("Still monitoring... ({}s elapsed)", i);
+            println!("仍在监听……（已过 {} 秒）", i);
         }
     }
-    
-    println!("Test finished. Dropping trigger.");
+
+    println!("测试结束，释放热键触发器。");
     drop(trigger);
 }

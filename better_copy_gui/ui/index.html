@@ -1,83 +1,86 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>BetterCopy</title>
+  <title>极速复制</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <div class="window-container" data-tauri-drag-region>
-    <!-- Content Area -->
+    <!-- 内容区域 -->
     <main class="window-content" data-tauri-drag-region>
-      
-      <!-- Preparing View (Shown during directory walking/profiling) -->
+
+      <!-- 准备视图（遍历目录、统计文件阶段显示） -->
       <div class="preparing-view" id="preparing-view" data-tauri-drag-region>
         <div class="spinner"></div>
-        <div class="preparing-text" id="preparing-text">Indexing files to speed up operation</div>
-        <div class="preparing-count" id="preparing-count">0 files indexed</div>
-        <button class="mini-cancel-btn" id="prep-cancel-btn">Cancel</button>
+        <div class="preparing-text" id="preparing-text">正在索引文件……</div>
+        <div class="preparing-count" id="preparing-count">已索引 0 个文件</div>
+        <button class="mini-cancel-btn" id="prep-cancel-btn">取消</button>
       </div>
 
-      <!-- Overall Progress Dashboard (Hidden during preparation) -->
+      <!-- 进度主视图（准备阶段隐藏） -->
       <div class="dashboard" id="dashboard" style="display: none;" data-tauri-drag-region>
-        <!-- Stats Grid -->
+        <!-- 统计卡片 -->
         <div class="stats-grid" data-tauri-drag-region>
           <div class="stat-card speed">
-            <span class="label" id="label-speed">Speed</span>
+            <span class="label" id="label-speed">速度</span>
             <span class="value" id="stat-speed">0.0 MB/s</span>
           </div>
           <div class="stat-card remaining">
-            <span class="label">Remaining</span>
-            <span class="value" id="stat-eta">Calculating...</span>
+            <span class="label">剩余时间</span>
+            <span class="value" id="stat-eta">计算中……</span>
           </div>
           <div class="stat-card files">
-            <span class="label">Files</span>
+            <span class="label">文件</span>
             <span class="value" id="stat-files">0 / 0</span>
           </div>
         </div>
 
-        <!-- Linear Progress Bar -->
+        <!-- 线性进度条 -->
         <div class="progress-bar-bg" data-tauri-drag-region>
           <div class="progress-bar-fill" id="progress-fill" style="width: 0%;"></div>
         </div>
 
-        <!-- Speed Graph (Replaces the green bar) -->
+        <!-- 速度曲线 -->
         <div class="graph-container" data-tauri-drag-region>
-          <canvas id="speed-canvas" width="308" height="24"></canvas>
+          <canvas id="speed-canvas"></canvas>
         </div>
 
-        <!-- Currently processed file -->
+        <!-- 当前正在处理的文件 -->
         <div class="current-file" id="current-file">—</div>
 
-        <!-- Progress Metadata & Cancel Button -->
+        <!-- 进度详情与取消按钮 -->
         <div class="progress-meta" data-tauri-drag-region>
-          <div data-tauri-drag-region style="white-space: nowrap;">
+          <div class="meta-left" data-tauri-drag-region>
             <span id="progress-percent">0%</span>
-            <span id="progress-bytes" style="margin-left: 8px;">0 MB / 0 MB</span>
+            <span id="progress-bytes">0 MB / 0 MB</span>
           </div>
-          <div style="display: flex; align-items: center; gap: 8px; white-space: nowrap;">
-            <span id="status-msg">Waiting...</span>
-            <button class="mini-cancel-btn" id="cancel-btn">Cancel</button>
+          <div class="meta-right">
+            <span id="status-msg">等待中……</span>
+            <button class="mini-cancel-btn" id="cancel-btn">取消</button>
           </div>
         </div>
+
+        <!-- 当前调度策略（目标盘类型与实际线程数） -->
+        <div class="strategy-line" id="strategy-line">—</div>
       </div>
 
-      <!-- Active Transfers List (Hidden via CSS) -->
+      <!-- 活动任务列表（默认隐藏） -->
       <div class="jobs-list" id="jobs-list" style="display: none;">
-        <div class="job-item empty">No active copy transfers.</div>
+        <div class="job-item empty">当前没有进行中的复制任务。</div>
       </div>
-      
-      <!-- Error Summary Overlay (Hidden by default) -->
+
+      <!-- 错误汇总浮层（默认隐藏） -->
       <div class="error-overlay" id="error-overlay" style="display: none;">
         <div class="error-header">
-          <span>⚠️ Transfer completed with errors</span>
+          <span>⚠️ 传输完成，但存在错误</span>
         </div>
         <div class="error-content" id="error-list">
-          <!-- Dynamically populated -->
+          <!-- 由脚本动态填充 -->
         </div>
         <div class="error-actions">
-          <button class="action-btn" id="error-close-btn">Dismiss</button>
+          <button class="action-btn" id="error-close-btn">关闭</button>
         </div>
       </div>
     </main>

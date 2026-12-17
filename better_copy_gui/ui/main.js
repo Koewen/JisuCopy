@@ -3,17 +3,21 @@ const { listen, emit } = window.__TAURI__.event;
 
 const appWindow = getCurrentWindow();
 
-// State for Speed Graph and Thread Animator
-let speedHistory = []; // Will store { percent: number, speed: number }
-let copyActive = false;
-let threadInterval = null;
-let animationFrameId = null;
+// 速度曲线历史数据：每项为 { percent, speed }
+let speedHistory = [];
 let lastGraphUpdateTime = 0;
 let currentPercent = 0;
 let isDelete = false;
 let hideTimer = null;
+let lastSpeed = 0;
 
-// HTML escaping helper to prevent XSS
+// 获取当前主题下的 CSS 变量值（用于画布按主题重绘）
+function cssVar(name, fallback) {
+  const value = getComputedStyle(document.documentElement).getPropertyValue(name);
+  return (value && value.trim()) || fallback;
+}
+
+// HTML 转义，防止注入
 function escapeHtml(str) {
   if (typeof str !== 'string') return '';
   return str
@@ -24,38 +28,22 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-// Helper to get file basename
+// 取路径中的文件名
 function getBasename(path) {
   if (!path) return '';
   const normalized = path.replace(/\\/g, '/');
   return normalized.split('/').pop() || path;
 }
 
-// Helper to format remaining time
+// 格式化剩余时间
 function formatTime(seconds) {
-  if (seconds < 60) return `${Math.round(seconds)}s`;
+  if (seconds < 60) return `${Math.round(seconds)} 秒`;
   const minutes = Math.floor(seconds / 60);
   const secs = Math.round(seconds % 60);
-  return `${minutes}m ${secs}s`;
+  return `${minutes} 分 ${secs} 秒`;
 }
 
-// Window control bindings
-const closeBtn = document.getElementById('close-btn');
-if (closeBtn) {
-  closeBtn.addEventListener('click', async () => {
-    try {
-      await emit('copy-cancel');
-    } catch (e) {
-      console.error(e);
-    }
-    try {
-      await appWindow.hide();
-    } catch (e) {
-      console.error(e);
-    }
-  });
-}
-
+// 取消按钮
 const cancelBtn = document.getElementById('cancel-btn');
 if (cancelBtn) {
   cancelBtn.addEventListener('click', async () => {
@@ -87,189 +75,166 @@ document.getElementById('error-close-btn').addEventListener('click', async () =>
   }
 });
 
-// Thread Visualization Animator
-function startThreadAnimation(concurrency) {
-  stopThreadAnimation();
-  
-  const threadGrid = document.getElementById('thread-grid');
-  if (threadGrid) {
-    threadGrid.innerHTML = '';
-    for (let i = 0; i < concurrency; i++) {
-      const dot = document.createElement('div');
-      dot.className = 'thread-dot';
-      threadGrid.appendChild(dot);
-    }
+// 按设备像素比调整画布实际像素尺寸，避免高分屏下发虚
+function resizeCanvas() {
+  const canvas = document.getElementById('speed-canvas');
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const width = Math.max(1, Math.round(rect.width * dpr));
+  const height = Math.max(1, Math.round(rect.height * dpr));
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
   }
-
-  copyActive = true;
-  let startTime = Date.now();
-
-  function animate() {
-    if (!copyActive) return;
-    const dots = document.querySelectorAll('.thread-dot');
-    if (dots && dots.length > 0) {
-      const elapsed = (Date.now() - startTime) / 1000;
-      dots.forEach((dot, index) => {
-        // Compute a smooth wave phase
-        const wave = Math.sin(elapsed * 5 + index * 0.5);
-        // Map wave (-1 to 1) to opacity/brightness (0.2 to 1.0)
-        const opacity = 0.2 + (wave + 1) * 0.4;
-        dot.style.opacity = opacity;
-        if (opacity > 0.5) {
-          dot.classList.add('active');
-        } else {
-          dot.classList.remove('active');
-        }
-      });
-    }
-    animationFrameId = requestAnimationFrame(animate);
-  }
-
-  animate();
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 
-function stopThreadAnimation() {
-  copyActive = false;
-  if (animationFrameId) {
-    cancelAnimationFrame(animationFrameId);
-    animationFrameId = null;
-  }
-  if (threadInterval) {
-    clearInterval(threadInterval);
-    threadInterval = null;
-  }
-  const dots = document.querySelectorAll('.thread-dot');
-  dots.forEach((dot) => {
-    dot.classList.remove('active');
-    dot.style.opacity = '0.15';
-  });
-}
-
-// SVG/Canvas Speed Graph Drawer (Acts as the progress bar)
-function drawSpeedGraph(percent, speed) {
+// 仅按当前历史数据重绘曲线（不新增数据点）
+function redrawSpeedGraph() {
   const canvas = document.getElementById('speed-canvas');
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
-  
-  // Start with 0% data point if history is empty
-  if (speedHistory.length === 0 && percent > 0) {
-    speedHistory.push({ percent: 0, speed: speed });
-  }
-  
-  speedHistory.push({ percent: percent, speed: speed });
-  currentPercent = percent;
-  
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  
-  // Draw grid lines
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.03)';
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.width / dpr;
+  const h = canvas.height / dpr;
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  // 网格线
+  ctx.strokeStyle = cssVar('--graph-grid', 'rgba(255,255,255,0.07)');
   ctx.lineWidth = 1;
   for (let i = 1; i < 3; i++) {
-    const y = (canvas.height / 3) * i;
+    const y = Math.round((h / 3) * i) + 0.5;
     ctx.beginPath();
     ctx.moveTo(0, y);
-    ctx.lineTo(canvas.width, y);
+    ctx.lineTo(w, y);
     ctx.stroke();
   }
-  
+
   if (speedHistory.length < 2) return;
-  
-  const maxSpeed = Math.max(...speedHistory.map(h => h.speed), 50.0); // Baseline scale of 50 MB/s
-  
-  // Draw gradient area under the line
-  const gradient = ctx.createLinearGradient(0, 0, 0, canvas.height);
-  gradient.addColorStop(0, 'rgba(16, 185, 129, 0.18)');
-  gradient.addColorStop(1, 'rgba(16, 185, 129, 0.0)');
-  
+
+  const maxSpeed = Math.max(...speedHistory.map((p) => p.speed), 50.0);
+  const xOf = (percent) => w * (percent / 100);
+  const yOf = (speed) => h - (speed / maxSpeed) * (h - 4) - 2;
+
+  // 曲线下方的渐变填充
+  const gradient = ctx.createLinearGradient(0, 0, 0, h);
+  gradient.addColorStop(0, cssVar('--graph-fill-top', 'rgba(56,189,248,0.32)'));
+  gradient.addColorStop(1, cssVar('--graph-fill-bottom', 'rgba(56,189,248,0.02)'));
+
   ctx.beginPath();
-  ctx.moveTo(0, canvas.height);
-  
+  ctx.moveTo(0, h);
   for (let i = 0; i < speedHistory.length; i++) {
-    const x = canvas.width * (speedHistory[i].percent / 100);
-    const y = canvas.height - (speedHistory[i].speed / maxSpeed) * (canvas.height - 4) - 2;
-    ctx.lineTo(x, y);
+    const p = speedHistory[i];
+    ctx.lineTo(xOf(p.percent), yOf(p.speed));
   }
-  const lastX = canvas.width * (currentPercent / 100);
-  ctx.lineTo(lastX, canvas.height);
+  ctx.lineTo(xOf(currentPercent), h);
   ctx.closePath();
   ctx.fillStyle = gradient;
   ctx.fill();
-  
-  // Draw line
+
+  // 曲线
   ctx.beginPath();
   for (let i = 0; i < speedHistory.length; i++) {
-    const x = canvas.width * (speedHistory[i].percent / 100);
-    const y = canvas.height - (speedHistory[i].speed / maxSpeed) * (canvas.height - 4) - 2;
-    if (i === 0) {
-      ctx.moveTo(x, y);
-    } else {
-      ctx.lineTo(x, y);
-    }
+    const p = speedHistory[i];
+    const x = xOf(p.percent);
+    const y = yOf(p.speed);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
   }
-  ctx.strokeStyle = '#34d399'; // Bright Emerald
+  ctx.strokeStyle = cssVar('--graph-line', '#38bdf8');
   ctx.lineWidth = 1.5;
+  ctx.lineJoin = 'round';
   ctx.stroke();
 }
 
-// Event listeners for copy progress updates
+// 新增一个速度采样点并重绘
+function drawSpeedGraph(percent, speed) {
+  if (speedHistory.length === 0 && percent > 0) {
+    speedHistory.push({ percent: 0, speed: speed });
+  }
+  speedHistory.push({ percent: percent, speed: speed });
+  currentPercent = percent;
+  lastSpeed = speed;
+  resizeCanvas();
+  redrawSpeedGraph();
+}
+
+// 窗口尺寸或主题变化时重设画布并按最后一次数据重绘
+window.addEventListener('resize', () => {
+  resizeCanvas();
+  redrawSpeedGraph();
+});
+const lightMedia = window.matchMedia('(prefers-color-scheme: light)');
+if (lightMedia.addEventListener) {
+  lightMedia.addEventListener('change', () => {
+    redrawSpeedGraph();
+  });
+}
+
+// 复制/删除开始事件
 listen('copy-start', (event) => {
   const { sources, destination, description, concurrency, total_files, total_bytes } = event.payload;
-  
-  // Detect if this is a delete operation (no destination path)
+
+  // 没有目标路径说明是删除操作
   isDelete = !destination;
-  
-  // Show preparing loader, hide main dashboard
+
+  // 显示准备视图，隐藏主进度视图
   document.getElementById('preparing-view').style.display = 'flex';
   document.getElementById('dashboard').style.display = 'none';
-  
+
   const labelSpeed = document.getElementById('label-speed');
   const preparingText = document.getElementById('preparing-text');
-  
+
   if (preparingText) {
-    preparingText.innerText = "Indexing files to speed up operation";
+    preparingText.innerText = '正在索引文件……';
   }
   const preparingCount = document.getElementById('preparing-count');
   if (preparingCount) {
-    preparingCount.innerText = "0 files indexed";
+    preparingCount.innerText = '已索引 0 个文件';
   }
 
   if (isDelete) {
-    if (labelSpeed) labelSpeed.innerText = "Delete Rate";
-    document.getElementById('stat-speed').innerText = '0 files/s';
-    document.getElementById('progress-bytes').innerText = `0 / ${total_files.toLocaleString()} files`;
+    if (labelSpeed) labelSpeed.innerText = '删除速度';
+    document.getElementById('stat-speed').innerText = '0 文件/秒';
+    document.getElementById('progress-bytes').innerText = `0 / ${total_files.toLocaleString()} 个文件`;
     document.getElementById('stat-files').innerText = `0 / ${total_files.toLocaleString()}`;
   } else {
-    if (labelSpeed) labelSpeed.innerText = "Speed";
+    if (labelSpeed) labelSpeed.innerText = '速度';
     document.getElementById('stat-speed').innerText = '0.0 MB/s';
-    const total_mb = (total_bytes / 1048576).toFixed(1);
-    document.getElementById('progress-bytes').innerText = `0.0 MB / ${total_mb} MB`;
+    const totalMb = (total_bytes / 1048576).toFixed(1);
+    document.getElementById('progress-bytes').innerText = `0.0 MB / ${totalMb} MB`;
     document.getElementById('stat-files').innerText = `0 / ${total_files.toLocaleString()}`;
   }
-  
-  // Reset graph history and clear canvas
+
+  // 重置曲线与画布
   speedHistory = [];
   currentPercent = 0;
   lastGraphUpdateTime = 0;
+  lastSpeed = 0;
   const canvas = document.getElementById('speed-canvas');
   if (canvas) {
-    const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    resizeCanvas();
+    redrawSpeedGraph();
   }
-  
-  const profileDesc = document.getElementById('profile-desc');
-  if (profileDesc) {
-    profileDesc.innerText = description || (isDelete ? "Deleting files..." : "Copying files...");
+
+  // 显示调度策略说明
+  const strategyLine = document.getElementById('strategy-line');
+  if (strategyLine) {
+    const desc = description || '';
+    strategyLine.innerText = desc ? `调度策略：${desc}` : '调度策略：—';
+    strategyLine.title = desc;
   }
-  const profileConcurrency = document.getElementById('profile-concurrency');
-  if (profileConcurrency) {
-    profileConcurrency.innerText = `${concurrency} threads`;
-  }
-  document.getElementById('stat-eta').innerText = 'Calculating...';
+
+  document.getElementById('stat-eta').innerText = '计算中……';
   document.getElementById('progress-percent').innerText = '0%';
-  document.getElementById('status-msg').innerText = 'Initializing...';
+  document.getElementById('status-msg').innerText = '初始化……';
   document.getElementById('cancel-btn').style.display = 'inline-block';
 
-  // Cancel a pending auto-hide from a previous job, reset progress bar & current file
+  // 取消上一轮任务遗留的自动隐藏计时
   if (hideTimer) {
     clearTimeout(hideTimer);
     hideTimer = null;
@@ -281,59 +246,54 @@ listen('copy-start', (event) => {
     curFile.innerText = '—';
     curFile.title = '';
   }
-  
-  // Update active transfer rows
+
+  // 更新活动任务行（默认隐藏区域）
   const jobsList = document.getElementById('jobs-list');
-  jobsList.innerHTML = '';
-  
-  sources.forEach((src) => {
-    const item = document.createElement('div');
-    item.className = 'job-item';
-    if (isDelete) {
-      item.innerHTML = `
-        <span style="font-weight: 500; color: #f87171; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 440px;" title="${escapeHtml(src)}">🗑️ Delete: ${escapeHtml(getBasename(src))}</span>
-      `;
-    } else {
-      item.innerHTML = `
-        <span style="font-weight: 500; color: #f3f4f6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px;" title="${escapeHtml(src)}">${escapeHtml(getBasename(src))}</span>
-        <span style="color: #6b7280; margin: 0 8px;">➔</span>
-        <span style="color: #9ca3af; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px;" title="${escapeHtml(destination)}">${escapeHtml(getBasename(destination))}</span>
-      `;
-    }
-    jobsList.appendChild(item);
-  });
-  
-  startThreadAnimation(concurrency);
+  if (jobsList) {
+    jobsList.innerHTML = '';
+    sources.forEach((src) => {
+      const item = document.createElement('div');
+      item.className = 'job-item';
+      if (isDelete) {
+        item.innerHTML = `<span title="${escapeHtml(src)}">删除：${escapeHtml(getBasename(src))}</span>`;
+      } else {
+        item.innerHTML = `<span title="${escapeHtml(src)}">${escapeHtml(getBasename(src))}</span> → <span title="${escapeHtml(destination)}">${escapeHtml(getBasename(destination))}</span>`;
+      }
+      jobsList.appendChild(item);
+    });
+  }
+
   document.getElementById('error-overlay').style.display = 'none';
 });
 
+// 进度更新事件
 listen('copy-progress', (event) => {
   const { files_completed, bytes_completed, speed_mbps, eta_seconds, total_files, total_bytes, current_file } = event.payload;
-  
-  // Hide preparing loader, show main dashboard
+
+  // 隐藏准备视图，显示主进度视图
   document.getElementById('preparing-view').style.display = 'none';
   document.getElementById('dashboard').style.display = 'flex';
-  
+
   document.getElementById('stat-files').innerText = `${files_completed.toLocaleString()} / ${total_files.toLocaleString()}`;
-  
+
   const isCountBased = isDelete || total_bytes === 0;
-  
+
   if (isCountBased) {
-    document.getElementById('stat-speed').innerText = `${Math.round(speed_mbps).toLocaleString()} files/s`;
+    document.getElementById('stat-speed').innerText = `${Math.round(speed_mbps).toLocaleString()} 文件/秒`;
   } else {
     document.getElementById('stat-speed').innerText = `${speed_mbps.toFixed(1)} MB/s`;
   }
-  
+
   if (eta_seconds < 0) {
-    document.getElementById('stat-eta').innerText = 'Calculating...';
+    document.getElementById('stat-eta').innerText = '计算中……';
   } else if (eta_seconds === 0) {
-    document.getElementById('stat-eta').innerText = 'Done';
+    document.getElementById('stat-eta').innerText = '完成';
   } else {
     document.getElementById('stat-eta').innerText = formatTime(eta_seconds);
   }
-  
-  const percent = total_bytes > 0 
-    ? Math.round((bytes_completed / total_bytes) * 100) 
+
+  const percent = total_bytes > 0
+    ? Math.round((bytes_completed / total_bytes) * 100)
     : (total_files > 0 ? Math.round((files_completed / total_files) * 100) : 0);
   document.getElementById('progress-percent').innerText = `${percent}%`;
 
@@ -345,17 +305,17 @@ listen('copy-progress', (event) => {
     curEl.innerText = getBasename(current_file);
     curEl.title = current_file;
   }
-  
+
   if (isCountBased) {
-    document.getElementById('progress-bytes').innerText = `${files_completed.toLocaleString()} / ${total_files.toLocaleString()} files`;
-    document.getElementById('status-msg').innerText = isDelete ? 'Deleting...' : 'Copying...';
+    document.getElementById('progress-bytes').innerText = `${files_completed.toLocaleString()} / ${total_files.toLocaleString()} 个文件`;
+    document.getElementById('status-msg').innerText = isDelete ? '删除中……' : '复制中……';
   } else {
-    const bytes_mb = (bytes_completed / 1048576).toFixed(1);
-    const total_mb = (total_bytes / 1048576).toFixed(1);
-    document.getElementById('progress-bytes').innerText = `${bytes_mb} MB / ${total_mb} MB`;
-    document.getElementById('status-msg').innerText = 'Copying...';
+    const bytesMb = (bytes_completed / 1048576).toFixed(1);
+    const totalMb = (total_bytes / 1048576).toFixed(1);
+    document.getElementById('progress-bytes').innerText = `${bytesMb} MB / ${totalMb} MB`;
+    document.getElementById('status-msg').innerText = '复制中……';
   }
-  
+
   const now = Date.now();
   if (now - lastGraphUpdateTime >= 250 || speedHistory.length === 0 || percent === 100) {
     drawSpeedGraph(percent, speed_mbps);
@@ -363,28 +323,26 @@ listen('copy-progress', (event) => {
   }
 });
 
+// 任务完成事件
 listen('copy-complete', (event) => {
   const { files_copied, bytes_copied, failures, was_cancelled } = event.payload;
-  
-  // Ensure main dashboard/overlay is shown on completion
+
   document.getElementById('preparing-view').style.display = 'none';
   document.getElementById('dashboard').style.display = 'flex';
-  
-  stopThreadAnimation();
-  
+
   if (failures && failures.length > 0) {
     const errorList = document.getElementById('error-list');
     errorList.innerHTML = '';
     failures.forEach(([path, err]) => {
       const p = document.createElement('div');
       p.style.marginBottom = '6px';
-      p.innerHTML = `<span style="color: #ef4444; font-weight: 500;">${escapeHtml(getBasename(path))}</span>: ${escapeHtml(err)}`;
+      p.innerHTML = `<span style="color: var(--error-title); font-weight: 600;">${escapeHtml(getBasename(path))}</span>：${escapeHtml(err)}`;
       errorList.appendChild(p);
     });
     document.getElementById('error-overlay').style.display = 'flex';
-    document.getElementById('status-msg').innerText = `Failed (${failures.length})`;
+    document.getElementById('status-msg').innerText = `失败（${failures.length}）`;
   } else if (was_cancelled) {
-    document.getElementById('status-msg').innerText = 'Cancelled';
+    document.getElementById('status-msg').innerText = '已取消';
     document.getElementById('cancel-btn').style.display = 'none';
     hideTimer = setTimeout(async () => {
       hideTimer = null;
@@ -395,7 +353,7 @@ listen('copy-complete', (event) => {
       }
     }, 1500);
   } else {
-    document.getElementById('status-msg').innerText = 'Done';
+    document.getElementById('status-msg').innerText = '完成';
     document.getElementById('cancel-btn').style.display = 'none';
     document.getElementById('progress-percent').innerText = '100%';
     const fill = document.getElementById('progress-fill');
@@ -411,10 +369,15 @@ listen('copy-complete', (event) => {
   }
 });
 
+// 索引进度事件
 listen('indexing-progress', (event) => {
   const count = event.payload;
   const preparingCount = document.getElementById('preparing-count');
   if (preparingCount) {
-    preparingCount.innerText = `${count.toLocaleString()} files indexed`;
+    preparingCount.innerText = `已索引 ${Number(count).toLocaleString()} 个文件`;
   }
 });
+
+// 启动时先按当前尺寸初始化画布
+resizeCanvas();
+redrawSpeedGraph();
