@@ -1,6 +1,4 @@
 /target
-/bench/fixtures/
-/bench/results/
-/bench/dest/
 .tauri
 dist
+

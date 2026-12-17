@@ -1,210 +1,154 @@
-# BetterCopy
+# 极速复制 · JisuCopy
 
-![BetterCopy Hero](hero.png)
+<p align="center">
+  <img src="app-icon.png" width="96" alt="极速复制图标">
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078d7.svg)](https://microsoft.com)
-[![Language: Rust](https://img.shields.io/badge/Language-Rust-ea4a35.svg)](https://www.rust-lang.org/)
+<p align="center">
+  <b>面向 Windows 的并行文件复制引擎，绑定资源管理器热键，零配置即可获得成倍的文件传输速度。</b><br>
+  原生液态玻璃进度窗口 · 设备感知自动调优 · 无托盘常驻 · 免管理员权限 · 零注入
+</p>
 
-**BetterCopy** is an auto-tuning, parallel copy and delete engine for Windows. It provides a blistering-fast replacement for native file copy and delete operations, bound directly to global hotkeys (**`Ctrl+Shift+V`** for paste and **`Ctrl+Shift+Delete`** for delete) that activate only when you focus Windows Explorer or the Desktop.
-
-> BetterCopy is designed to maximize speed on modern solid-state storage (NVMe, SSDs, UASP USBs). It does not improve copy or delete performance on mechanical hard drives (HDDs), where the engine auto-detects seek-penalty characteristics and safely falls back to single-threaded sequential execution to prevent disk head thrashing.
-
-### ✦ See It in Action
-
-BetterCopy vs. Windows Explorer (Explorer playback is sped up 6x for brevity):
-
-https://github.com/user-attachments/assets/45a0fd7e-2392-4fd9-84ee-0f99900cf103
-
----
-
-
-## ✦ The Philosophy
-
-BetterCopy is designed to have the **largest impact on typical Windows file copy performance with the least effort by the user**. 
-
-It does not compete with feature-heavy power-user tools like TeraCopy or FastCopy, nor does it aim to support complex environments like cloud drives. The goal is to make copying better for the typical user without them ever having to think about it.
-
-It is built around a simple, uncompromising brand promise:
-* **No Admin:** Runs entirely in user space. No elevation prompts, no UAC bypasses.
-* **No Injection:** Zero DLL injection into `explorer.exe` or hooking of `SHFileOperation`.
-* **No Residue:** No background services, tray clutter, or leftover registry junk.
-* **Low Footprint:** CPU usage is near-zero when idle (~0.01% from the background daemon polling 100x/sec for focus/hotkeys). Memory usage sits at ~30–50MB of RAM (required to keep the Tauri/WebView2 dashboard engine pre-warmed for instant paste response).
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/许可证-MIT-blue.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/平台-Windows%2010%2F11-0078d7.svg" alt="Platform: Windows">
+  <img src="https://img.shields.io/badge/语言-Rust-orange.svg" alt="Language: Rust">
+  <img src="https://img.shields.io/badge/界面-Tauri%202%20%2B%20WebView2-24c8db.svg" alt="UI: Tauri 2">
+</p>
 
 ---
 
-## ✦ Product Positioning
+## 这是什么
 
-BetterCopy occupies a unique sweet spot in the file-transfer ecosystem, bridging the gap between raw command-line performance and seamless native consumer usability:
+Windows 资源管理器复制大量小文件时是单线程顺序读写，速度慢且进度窗口简陋。市面上更快的方式要么是命令行工具（Robocopy 等），要么需要替换系统外壳、注入 `explorer.exe` 或常驻托盘服务。
 
-| Dimension | Standard Windows Copy | CLI Tools (Robocopy / Rsync) | Shell Replacements (TeraCopy / FastCopy) | BetterCopy |
-| :--- | :--- | :--- | :--- | :--- |
-| **Speed (Tiny Files)** | 🐌 Slow (Sequential I/O) | ⚡ Fast (Parallelized) | ⚡ Fast (Parallelized) | ⚡ **Fast (Parallelized)** |
-| **Interface** | Native & Seamless | CLI Only (Shell/Scripts) | Heavy custom GUI / Overlay | **Transient Dashboard (Auto-dismisses)** |
-| **Trigger** | `Ctrl+V` / `Shift+Delete` | Manual command invocation | Overrides standard copy handlers | **`Ctrl+Shift+V` / `Ctrl+Shift+Delete` (Focus-gated)** |
-| **System Residue** | None (Built-in) | None | System services & registry hooks | **None (No admin required, zero residue)** |
-| **Security Footprint** | None | None | DLL Injection / Shell Hooks (Trips AV) | **None (Safe native Win32 & COM APIs)** |
-| **Configuration** | Zero Config | Complex flags (`/MT`, `/J`, `/E`) | Manual buffer & cache size tuning | **Zero Config (IOCTL-based Auto-Tuning)** |
+**极速复制（JisuCopy）** 走另一条路：不替换资源管理器、不注入系统进程，只在资源管理器或桌面处于前台时接管两个热键——`Ctrl+Shift+V` 粘贴与 `Ctrl+Shift+Delete` 删除——用多线程并行引擎完成传输，并在右下角弹出一个随系统深浅色自适应的液态玻璃进度窗口，任务结束自动消失。
+
+- **零配置**：自动探测源盘与目标盘的物理介质类型，为你决定最优并发策略。
+- **零侵入**：纯用户态程序，不需要管理员权限，不注入资源管理器，不修改系统外壳，无托盘图标。
+- **零残留**：主窗口只在传输时出现，无配置文件、无注册表项、无后台服务。
+- **可预期**：遇到同名文件按 Windows 习惯询问（替换 / 跳过 / 保留两者），覆盖前备份旧文件，失败自动还原。
 
 ---
 
-## ✦ How It Works
+## 核心特性
 
-Windows Explorer copies files sequentially, one-by-one. Third-party tools either require you to use their own clunky file manager or inject dangerous hooks into the Windows shell. BetterCopy offers a third way:
+### 传输引擎
 
-1. **Focus-Gated Trigger:** A lightweight message-only Win32 window registers global hotkeys (`Ctrl+Shift+V` for paste and `Ctrl+Shift+Delete` for delete). 
-2. **Context Gating:** It listens to native Windows focus events (`SetWinEventHook`) to ensure hotkeys are only active when Windows Explorer (`CabinetWClass`) or the Desktop is in the foreground. If you are renaming a file or focused in another application, the keystrokes pass through naturally.
-3. **COM Path & Selection Resolution:** When triggered, it queries the active Explorer window via COM APIs (`IShellWindows` ➔ `IFolderView2`) to find exactly where your cursor is focused:
-   * **For Copy/Move:** It reads the source files from your clipboard (`CF_HDROP`) and starts copying to the resolved destination.
-   * **For Delete:** It queries the currently selected items via COM (`GetSelection`), maps them to filesystem paths, and deletes them in parallel.
-4. **Auto-Tuning Engine:** It queries physical storage geometries using Win32 storage IOCTLs:
-   * **NVMe SSDs:** Automatically ramps up thread concurrency (16 threads by default) to maximize queue depth.
-   * **HDDs:** Safely falls back to single-threaded sequential copying to prevent thrashing.
-   * **USB Enclosures:** Detects modern UASP vs. legacy BOT protocols to dynamically optimize I/O.
-5. **Dual-Queue Architecture:** Separate worker pools process small (<1MB) and large (>=1MB) files concurrently, preventing massive sequential files from starving tiny files.
+| 能力 | 说明 |
+| :--- | :--- |
+| **设备感知并行调度** | 通过存储 IOCTL 识别目标与源介质：NVMe/SSD 最多 8 线程、USB 存储 2 线程、网络共享 2 线程、机械硬盘自动退回 1 线程顺序读写避免磁头寻道、源与目标在同一物理盘时限流、未知设备走保守模式 |
+| **小文件分组派发** | 按目标父目录分组并分块派发，多个线程并行处理同一大目录，同时避免争抢同一 NTFS 目录索引锁 |
+| **大文件无缓冲直写** | 单文件 ≥ 256 MB 时绕过系统页缓存，避免污染内存并保持持续写速 |
+| **同卷目录移动 O(1)** | 同卷单个目录移动且无冲突时直接对目录改名，耗时与目录内文件数量无关 |
+| **跨卷移动两阶段** | 先复制全部文件，成功后才删除源文件；失败或取消的文件保留不动 |
+| **符号链接安全** | 跳过重解析点（符号链接、目录联接），不跟随、不递归，避免环路复制 |
+| **长路径支持** | 全程使用 `\\?\` 扩展长度路径，突破 260 字符限制 |
+| **冲突处理** | 替换（先备份旧文件，成功后再删除备份，失败自动还原）/ 跳过 / 保留两者（自动生成“ - 副本”命名），支持“为所有冲突执行同一操作” |
+| **传输前预检** | 目标目录可写性探测、目标磁盘剩余空间校验（不低于总大小的 1.05 倍）、禁止把目录复制到自身内部 |
+| **可中断** | 随时取消；半成品目标文件会被清理，覆盖过的旧文件会被还原 |
+| **进度与统计** | 独立进度线程按 100 ms 上报已完成文件/字节、瞬时速度与平均速度、剩余时间；同时同步任务栏进度条 |
 
----
+### 进度窗口
 
-## ✦ Performance (Sandwich Benchmarks)
+- **原生实时折射玻璃**：独立分层窗口直接采样桌面壁纸，在窗口边缘做折射、色散与高光，内部保持通透；文字颜色随玻璃背后壁纸亮度自动在深色/浅色之间切换。拖动时自适应提高跟随频率，静止时几乎零开销。
+- **速度曲线**：60 秒时间轴滚动窗口，按主题着色，末端圆点标记当前速度。
+- **信息一览**：速度（MB/s 或 GB/s 自适应）、剩余时间（支持小时级与“即将完成”）、文件计数、已传字节与总量、当前文件名、当前调度策略。
+- **收尾细节**：完成后展示耗时、平均速度或删除文件数；自动隐藏前鼠标悬停在窗口上会暂停计时；取消按钮点击后进入“取消中…”防重复触发。
+- **两种进度视图**：索引阶段显示实时已索引文件数，传输阶段切换为主面板；同名冲突与失败清单以浮层呈现。
 
-We benchmarked BetterCopy against Microsoft's industry-standard `robocopy` using a symmetrical sandwich test structure (exposing SSD write-amplification noise and clearing file-caching drift) with a **100,000 tiny-file fixture (800MB total)**.
+### 命令行工具
 
-| Copy Engine | Commands / Options | Average Time (s) | Speedup vs. Best Robocopy |
-| :--- | :--- | :--- | :--- |
-| **BetterCopy (`bcopy`)** | Default (Auto-Tuned) | **21.71s** | **1.63x faster** (Baseline) |
-| **Robocopy** | `/MT:32` (Threads) | 35.43s | 1.00x |
-| **Robocopy** | `/MT:32 /J` (Unbuffered) | 38.39s | 0.92x |
-| **Windows Explorer** | Defender Enabled (Manual) | 240s - 300s (4m - 5m) | 0.12x - 0.15x (7x - 8x slower) |
+仓库同时提供命令行版本 `bcopy.exe`，与图形版共用同一套引擎：
 
-*BetterCopy achieves a **63.2% throughput improvement** over the fastest possible Robocopy configuration, and is **11x to 14x faster** than native Windows Explorer when copying tiny files on NVMe drives with Windows Defender fully active.*
-
-> [!WARNING]
-> **Benchmarking Disclaimer (n=1):** All benchmark results were collected in a single test environment (n=1) on a **SKHynix_HFS001TEM4X182N** NVMe SSD with Windows Defender enabled. Actual performance will vary depending on your drive controller, thermal limits, filesystem overhead, and antivirus active scanning configuration.
-
----
-
-## ✦ Architecture
-
-```
-                 [ Ctrl+Shift+V Global Hotkey ]
-                              │
-                    ( Gated Focus Check )
-                   /                     \
-        Active in Explorer?           Focused elsewhere?
-               /                             \
-    [ COM Path Resolution ]            [ Pass-through Key ]
-              │
-    [ Auto-Tune Storage Profile ]
-    (Query IOCTL Seek Penalty/UASP)
-         /                      \
-    Spinning Disk?            Internal NVMe / SSD?
-       /                          \
-[ 1 Thread (Sequential) ]    [ Dual Queues (16 Threads) ]
-                              ├── Small Files (<1MB)
-                              └── Large Files (>=1MB) (Unbuffered I/O)
+```text
+用法：bcopy [copy|move] [--threads N] [--on-conflict ask|overwrite|skip|keepboth] <源路径...> <目标目录>
+      bcopy --gen-fixture <目录>                生成基准测试夹具（500 目录 × 200 文件，共 10 万个小文件）
+      bcopy --bench <测试源目录> <测试目标目录>  运行一次基准测试并自动清理目标
 ```
 
 ---
 
-## ✦ Usage
+## 快速开始
 
-### Global Hotkey (Copy/Paste)
-1. Launch the BetterCopy daemon (`better_copy_gui.exe`).
-2. Go to Windows Explorer or your Desktop.
-3. Copy one or more folders (`Ctrl+C`).
-4. Navigate to your target directory and press **`Ctrl+Shift+V`**.
-5. A beautiful, transient Tauri progress dashboard will show the execution plan, speed, and real-time concurrency status.
+### 环境要求
 
-### Global Hotkey (Delete)
-1. Launch the BetterCopy daemon (`better_copy_gui.exe`).
-2. Go to Windows Explorer or your Desktop.
-3. Select one or more files/folders.
-4. Press **`Ctrl+Shift+Delete`**.
-5. The Tauri dashboard will pop up, displaying a transient deletion progress bar, delete rate (in files/second), and a live Canvas speed chart.
+- Windows 10 / 11（图形界面依赖系统自带的 WebView2 运行时）
+- 构建需要 Rust 稳定版（支持 edition 2024）与 Cargo
 
-### Command Line Interface (`bcopy`)
-For scripting, automation, or CLI-first workflows:
-```bash
-# Copy source to destination using the auto-tuned parallel engine
-bcopy.exe copy "C:\source\path" "D:\dest\path"
+### 从源码构建
 
-# Move source to destination safely (copy, verify, delete)
-bcopy.exe move "C:\source\path" "D:\dest\path"
+```powershell
+# 图形版（主程序）
+cargo build --release --package better_copy_gui
+
+# 命令行版
+cargo build --release --package bcopy
 ```
 
----
+构建产物位于 `target/release/`：`better_copy_gui.exe`（图形版）与 `bcopy.exe`（命令行版）。
 
-## ✦ Building from Source
+### 运行
 
-### Prerequisites
-* [Rust](https://www.rust-lang.org/) (Stable channel)
-* [C++ Build Tools for Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (which installs the MSVC compiler and Windows SDK automatically)
-
-### Step-by-Step Build
-
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/articulite/BetterCopy.git
-   cd BetterCopy
-   ```
-
-2. Build both the CLI and GUI executables:
-   ```bash
-   cargo build --release
-   ```
-   Once compiled, you will find the self-contained, portable executables in the workspace output directory:
-   * **GUI App:** `target/release/better_copy_gui.exe`
-   * **CLI Engine:** `target/release/bcopy.exe`
+直接运行 `better_copy_gui.exe`，程序在后台驻留并监听热键（任务栏与通知区域不显示图标）。需要退出时在任务管理器中结束 `better_copy_gui.exe` 即可。
 
 ---
 
-## ✦ FAQ
+## 使用方式
 
-#### Q: Why does the dashboard show a spinner before the copy starts?
-**A:** BetterCopy opens the progress window immediately upon hotkey press to provide instant visual feedback. Before copying or deleting starts, the engine performs a fast background directory traversal and pre-flight checks (disk space, permissions, and folder loops) to ensure it doesn't fail mid-operation and to classify files into optimal small/large queues.
+1. **复制 / 移动**：在资源管理器中选中文件，按 `Ctrl+C`（复制）或 `Ctrl+X`（剪切），切到目标文件夹后按 **`Ctrl+Shift+V`** 开始粘贴。窗口右下角弹出进度面板。
+2. **删除**：在资源管理器中选中文件或文件夹，按 **`Ctrl+Shift+Delete`**，引擎并行删除并显示进度。
+3. **同名冲突**：目标已存在同名文件时弹出冲突面板，逐项或一次性选择“替换目标文件 / 跳过 / 保留两者”，面板会对比源文件与目标文件的大小和修改时间并标注哪一方较新。
+4. **取消与错误**：传输中可点击“取消”；存在失败项时结束后展示错误清单（文件与原因）。
 
-#### Q: Why does `Ctrl+Shift+V` sometimes not do anything?
-**A:** BetterCopy uses focus-gating. The hotkey only triggers when Windows Explorer or the Desktop is active. If you are renaming a file or focused in another app, the keypress passes through naturally.
-
-#### Q: Does it support network drives / UNC paths?
-**A:** Yes. BetterCopy supports network/UNC drives. The engine auto-detects remote drives and safely limits concurrency to a lower thread count (2 threads) to prevent network congestion. (Note: Cloud-sync folders like OneDrive or Google Drive are not officially supported).
+> 热键仅在当前前台窗口为资源管理器（`CabinetWClass`）或桌面（`Progman` / `WorkerW`）时生效；在其他程序中按键会原样传递，不影响正常输入。
 
 ---
 
-## ✦ License
+## 架构
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+```
+better_copy_core/   核心库
+  ├─ walker.rs         目录遍历、冲突收集、长路径处理、复制/删除工作列表构建
+  ├─ engine.rs         设备感知调度、并行复制/移动/删除引擎、备份还原、目录时间戳还原
+  ├─ profiler.rs       存储设备探测（介质类型、物理盘号、卷序列号、剩余空间）
+  └─ trigger.rs        焦点门控的全局热键、剪贴板与资源管理器目标路径解析
+bcopy/              命令行版本（与核心库共用引擎）
+better_copy_gui/    图形版（Tauri 2）
+  ├─ src-tauri/        主进程：任务队列、预检、进度事件、原生玻璃层
+  │   └─ src/glass/    分层玻璃窗口、壁纸采样、着色器与窗口管理
+  └─ ui/               进度面板（原生 HTML/CSS/JS，无前端框架）
+.github/workflows/  GitHub Actions 自动构建 Windows 产物
+```
+
+技术栈：Rust（Win32 API / `windows` crate）、Tauri 2 + WebView2、纯手写前端。
 
 ---
 
-## ✦ Roadmap & TODO
+## 性能参考
 
-### Core Copy Engine
-- [x] **Focus-Gated Global Hotkey (`Ctrl+Shift+V`)** — Activates only when standard Windows Explorer or Desktop is in the foreground.
-- [x] **Focus-Gated Global Hotkey (`Ctrl+Shift+Delete`)** — High-performance parallel deletion of selected items in Windows Explorer or Desktop.
-- [x] **Rename Guard** — Passes keystrokes through when editing file names.
-- [x] **Context Path & Selection Resolution** — Dynamically queries active Explorer via COM APIs, clipboard `CF_HDROP`, or shell selection lists.
-- [x] **Storage Profiling & Auto-Tuning** — Detects HDD vs SSD (seek penalty) and UASP vs BOT USB via Win32 storage IOCTLs to auto-select optimal thread concurrency.
-- [x] **Path & Loop Protection** — Bypasses `MAX_PATH` (using `\\?\` prefix) and skips reparse points (symlinks/junctions).
-- [x] **Dual-Queue Architecture** — Separate worker pools for small (<1MB) and large (>=1MB) files to prevent starvation.
-- [x] **Direct I/O & Low-Overhead Copy** — One-handle-rule implementation with selective pre-allocation and cached metadata writes.
-- [x] **Unbuffered I/O** — Bypasses system file caching for large files.
-- [x] **Two-Phase Moves** — Safe transaction-like moves (copy-verify-delete) and same-volume rename optimization.
-- [x] **Preflight Safeguards** — Performs space checks, UNC rejection, write probing, and self-copy detection.
-- [x] **Sleep Prevention** — Inhibits system standby during copy using Win32 execution state management.
-- [x] **Job Cancellation** — Safe abort triggers with rollback of partial target files.
-- [ ] **In-Flight Pause & Resume** — Support pausing and resuming active copy processes.
-- [ ] **Device-Gone Resiliency** — Automatically pause and poll/retry when external drives disconnect.
-- [ ] **UAC Elevation Prompts** — Offer privilege elevation on write permission failures.
+在 10 万个 8 KB 小文件（500 目录 × 200 文件）的测试集上，与 Windows 自带工具对比（测试机为 NVMe 固态硬盘，关闭 Defender 实时扫描，每次清理后冷却 60 秒）：
 
-### GUI & User Experience
-- [x] **Tauri Integration** — Self-contained background application with system tray and single-instance locks.
-- [x] **Transient Progress Dashboard** — Borderless, centered window displaying queue details, speed (MB/s), ETA, and taskbar progress states.
-- [x] **Windows Aesthetics** — Modern interface styling utilizing Windows Mica/Acrylic transparency blur.
-- [x] **Automatic Hide/Dismiss** — Auto-dismisses window upon completion of all jobs.
-- [ ] **Copy/Move Pause Buttons** — Frontend buttons to pause/resume copy actions in the GUI.
-- [ ] **Detailed Error log viewer** — Detailed report of failures within the UI.
+| 工具 | 耗时 | 吞吐 |
+| :--- | :---: | :---: |
+| **极速复制（bcopy）** | 16.2 – 20.2 秒 | 4,950 – 6,180 文件/秒 |
+| Robocopy `/MT:32` | 33.3 秒 | 3,004 文件/秒 |
+| Robocopy `/MT:32 /J` | 35.3 秒 | 2,832 文件/秒 |
 
-### Packaging & Benchmarking
-- [x] **Symmetrical Benchmarking Harness** — PowerShell fixture generator and test harness.
-- [ ] **MSI Installer Package** — Professional installer creation.
+不同硬件、文件系统与安全软件环境下数据会有差异，机械硬盘场景下引擎会主动退回单线程顺序模式，不以并行换速度。
+
+---
+
+## 已知限制
+
+- 仅支持 Windows；图形界面需要系统 WebView2 运行时。
+- 不追求复杂功能：无计划任务、无筛选规则、无云端盘支持，外观固定为默认液态玻璃并跟随系统深浅色，不提供设置面板。
+- 单个超大文件内部不拆分并行（多线程作用于文件之间）。
+- 符号链接与目录联接会被跳过并在结果中提示。
+- 无托盘常驻设计：界面窗口只在传输时出现，退出需手动结束进程。
+
+---
+
+## 许可证
+
+[MIT](LICENSE)
