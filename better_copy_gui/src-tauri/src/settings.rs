@@ -52,12 +52,12 @@ impl GlassSettings {
     pub fn liquid() -> Self {
         Self {
             preset: "liquid".into(),
-            clarity: 0.90,
-            blur: 0.50,
+            clarity: 0.95,
+            blur: 0.35,
             refract: 30.0,
             edge: 24.0,
-            dispersion: 0.30,
-            highlight: 0.80,
+            dispersion: 0.28,
+            highlight: 0.75,
             shadow: 0.30,
             tint: "#FFFFFF".into(),
             radius: 12.0,

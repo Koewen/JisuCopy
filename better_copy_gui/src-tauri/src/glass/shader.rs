@@ -13,6 +13,8 @@ pub struct Geom {
     pub rim: f32,
     /// 外侧投影不透明度 0..1
     pub shadow: f32,
+    /// 到圆角矩形边界的有符号距离（内部为负，边界为 0）
+    pub d: f32,
 }
 
 pub struct GeomCache {
@@ -83,7 +85,8 @@ pub fn build_geometry(
             }
 
             let inside = clamp01(0.5 - d);
-            let rim = smoothstep(-edge.max(1.0), -0.5, d) * inside;
+            // 高光只集中在很窄的边缘线（约边缘宽度的 35%），保持玻璃整体通透不发雾
+            let rim = smoothstep(-edge.max(1.0) * 0.35, -0.5, d) * inside;
             let st = clamp01(1.0 - d / margin.max(1.0));
             let shadow = if d > 0.0 {
                 shadow_strength * st * st * 0.55
@@ -97,6 +100,7 @@ pub fn build_geometry(
                 inside,
                 rim,
                 shadow: clamp01(shadow),
+                d,
             };
         }
     }
@@ -112,6 +116,8 @@ pub fn build_geometry(
 pub struct RenderParams {
     pub clarity: f32,
     pub refract_px: f32,
+    /// 折射作用的边缘带宽（像素）：只在这一圈内发生透镜式偏折，内部保持清晰通透
+    pub edge_px: f32,
     pub dispersion: f32,
     pub highlight: f32,
     pub shadow: f32,
@@ -229,8 +235,9 @@ pub fn render(cache: &GeomCache, blurred: &[[f32; 3]], params: &RenderParams, ou
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
 
-            // 折射偏移（边缘最强）
-            let strength = params.refract_px * p.inside;
+            // 折射偏移：只在边缘带内生效（内部法线无效且不偏移，整块玻璃保持透明清晰）
+            let band = smoothstep(-params.edge_px * 1.5, 0.0, p.d);
+            let strength = params.refract_px * band * p.inside;
             let ox = p.nx * strength;
             let oy = p.ny * strength;
             let k = params.dispersion * 0.22;
@@ -251,17 +258,17 @@ pub fn render(cache: &GeomCache, blurred: &[[f32; 3]], params: &RenderParams, ou
             b = (lum + (b - lum) * boost).max(0.0);
 
             // 色调混合：通透度越高，色调占比越低
-            let tm = tint_mix * 0.92 + 0.02;
+            let tm = tint_mix * 0.95 + 0.01;
             r = (r * (1.0 - tm) + params.tint[0] * tm).clamp(0.0, 1.0);
             g = (g * (1.0 - tm) + params.tint[1] * tm).clamp(0.0, 1.0);
             b = (b * (1.0 - tm) + params.tint[2] * tm).clamp(0.0, 1.0);
 
-            // 边缘高光（朝向光源的上/左边更亮）
+            // 边缘高光（朝向光源的上/左边更亮），只在窄边带上出现，像真实玻璃的折光棱
             let facing = (p.nx * light[0] + p.ny * light[1]).max(0.0);
-            let hl = params.highlight * p.rim * (0.22 + 0.78 * facing) * 0.85;
-            // 顶部柔和光泽
+            let hl = params.highlight * p.rim * (0.18 + 0.82 * facing) * 0.70;
+            // 顶部极轻的光泽渐变，避免整块发白
             let top_sheen =
-                params.highlight * 0.06 * p.inside * (1.0 - (fy / h as f32)).powi(3);
+                params.highlight * 0.025 * p.inside * (1.0 - (fy / h as f32)).powi(4);
             let add = (hl + top_sheen).clamp(0.0, 1.0);
             r = (r + add * (1.0 - r)).clamp(0.0, 1.0);
             g = (g + add * (1.0 - g)).clamp(0.0, 1.0);

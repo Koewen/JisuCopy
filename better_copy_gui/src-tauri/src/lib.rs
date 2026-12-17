@@ -200,12 +200,12 @@ pub fn run() {
       glass::spawn_surface(state.clone(), glass::SurfaceSpec {
           label: "main",
           title: "极速复制",
-          capture_ms: 250,
+          capture_ms: 2000,
       });
       glass::spawn_surface(state.clone(), glass::SurfaceSpec {
           label: "settings",
           title: "BetterCopy 设置",
-          capture_ms: 600,
+          capture_ms: 4000,
       });
 
       if start_settings {

@@ -1,6 +1,9 @@
 //! 原生实时折射玻璃表面：为每个 Tauri 窗口维护一个点击穿透的分层玻璃窗口，
-//! 位于目标窗口正后方，采样其背后的屏幕内容做折射/模糊/色散后提交显示。
-//! 性能策略：目标隐藏时 0 帧；静止时按 capture_ms 低频采样；背景未变化且参数未变时跳过重绘。
+//! 位于目标窗口正后方，以其屏幕位置对应的**桌面壁纸**作为背景做折射/模糊/色散后提交显示。
+//!
+//! 采样桌面壁纸窗口（Progman，PrintWindow PW_RENDERFULLCONTENT）而不是屏幕 BitBlt：
+//! 1. 不会把玻璃窗口或目标窗口自身的内容卷进背景（避免自反馈导致的斜纹与发灰）；
+//! 2. 壁纸基本静止，可以低频刷新并缓存，窗口静止时几乎零开销。
 
 use super::shader::{self, GeomCache, RenderParams};
 use super::win32::*;
@@ -15,6 +18,7 @@ use std::time::{Duration, Instant};
 pub struct SurfaceSpec {
     pub label: &'static str,
     pub title: &'static str,
+    /// 壁纸刷新间隔（毫秒）
     pub capture_ms: u64,
 }
 
@@ -86,6 +90,128 @@ impl Drop for Dib {
                 }
                 DeleteDC(self.dc);
             }
+        }
+    }
+}
+
+// ========== 桌面壁纸快照 ==========
+
+struct Wallpaper {
+    dib: Dib,
+    left: i32,
+    top: i32,
+    ok: bool,
+}
+
+/// 抓取桌面壁纸窗口（Progman）到快照；失败返回 false（调用方用合成渐变兜底）
+unsafe fn capture_wallpaper(slot: &mut Option<Wallpaper>) -> bool {
+    let cls = wide("Progman");
+    let prog = FindWindowExW(null_mut(), null_mut(), cls.as_ptr(), null());
+    if prog.is_null() {
+        return false;
+    }
+    let mut rect = RECT::default();
+    if GetWindowRect(prog, &mut rect) == 0 {
+        return false;
+    }
+    let w = (rect.right - rect.left).max(1) as usize;
+    let h = (rect.bottom - rect.top).max(1) as usize;
+    let need_new = match slot {
+        Some(wp) => wp.dib.w != w || wp.dib.h != h,
+        None => true,
+    };
+    if need_new {
+        match Dib::create(w, h) {
+            Some(d) => {
+                *slot = Some(Wallpaper {
+                    dib: d,
+                    left: rect.left,
+                    top: rect.top,
+                    ok: false,
+                });
+            }
+            None => return false,
+        }
+    }
+    let wp = match slot.as_mut() {
+        Some(x) => x,
+        None => return false,
+    };
+    wp.left = rect.left;
+    wp.top = rect.top;
+    // 清空缓冲，避免 PrintWindow 失败时残留旧画面被误判为有效壁纸
+    std::ptr::write_bytes(wp.dib.bits, 0, w * h);
+    let ok = PrintWindow(prog, wp.dib.dc, PW_RENDERFULLCONTENT) != 0;
+    if ok {
+        GdiFlush();
+    }
+    wp.ok = ok;
+    ok
+}
+
+/// 壁纸像素的稀疏校验和：用于判断壁纸是否真的变化（全黑视为无效，返回 0）
+fn wallpaper_checksum(wp: &Wallpaper) -> u64 {
+    let n = wp.dib.w * wp.dib.h;
+    let mut hash: u64 = 1469598103934665603;
+    let step = 97usize;
+    let mut nonzero = false;
+    let mut i = 0usize;
+    unsafe {
+        while i < n {
+            let p = *wp.dib.bits.add(i);
+            if p & 0x00FF_FFFF != 0 {
+                nonzero = true;
+            }
+            hash ^= p as u64;
+            hash = hash.wrapping_mul(1099511628211);
+            i += step;
+        }
+    }
+    if nonzero {
+        hash
+    } else {
+        0
+    }
+}
+
+/// 从壁纸快照中裁剪出玻璃缓冲对应的区域（屏幕坐标 → 壁纸快照坐标，越界时夹取到边缘）
+fn sample_wallpaper(wp: &Wallpaper, gx: i32, gy: i32, bw: usize, bh: usize, out: &mut Vec<[f32; 3]>) {
+    out.resize(bw * bh, [0.0; 3]);
+    let w = wp.dib.w as i64;
+    let h = wp.dib.h as i64;
+    let left = wp.left as i64;
+    let top = wp.top as i64;
+    let inv = 1.0f32 / 255.0;
+    unsafe {
+        let bits = wp.dib.bits;
+        for y in 0..bh {
+            let wy = (gy as i64 + y as i64 - top).clamp(0, h - 1) as usize;
+            let row = bits.add(wy * wp.dib.w);
+            let dst = &mut out[y * bw..(y + 1) * bw];
+            for x in 0..bw {
+                let wx = (gx as i64 + x as i64 - left).clamp(0, w - 1) as usize;
+                let p = *row.add(wx);
+                let r = ((p >> 16) & 0xFF) as f32 * inv;
+                let g = ((p >> 8) & 0xFF) as f32 * inv;
+                let b = (p & 0xFF) as f32 * inv;
+                dst[x] = [r, g, b];
+            }
+        }
+    }
+}
+
+/// 壁纸抓取失败时的合成渐变（柔和的蓝 — 紫 — 青过渡），保证玻璃仍有通透的底色
+fn synthetic_fill(raw: &mut Vec<[f32; 3]>, w: usize, h: usize, seed: u64) {
+    raw.resize(w * h, [0.0; 3]);
+    let phase = (seed % 360) as f32 * 0.01745;
+    for y in 0..h {
+        let fy = y as f32 / h.max(1) as f32;
+        for x in 0..w {
+            let fx = x as f32 / w.max(1) as f32;
+            let r = 0.16 + 0.12 * (fx * 2.6 + phase).sin().abs();
+            let g = 0.24 + 0.16 * (fy * 2.2 + 0.6).sin().abs();
+            let b = 0.36 + 0.22 * ((fx + fy) * 1.7).sin().abs();
+            raw[y * w + x] = [r, g, b];
         }
     }
 }
@@ -196,7 +322,7 @@ fn find_target(pid: u32, title_w: &[u16]) -> HWND {
     data.found
 }
 
-// ========== 主循环 ==========
+// ========== 状态上报 ==========
 
 fn report_fallback(state: &AppState, label: &'static str) {
     state.glass_update(label, |g| {
@@ -219,52 +345,7 @@ fn report_ink(state: &AppState, label: &'static str, ink: &str) {
     state.emit(label, "glass-ink", ink.to_string());
 }
 
-unsafe fn read_raw(cap: &Dib, raw: &mut Vec<[f32; 3]>) {
-    let n = cap.w * cap.h;
-    raw.resize(n, [0.0; 3]);
-    let ptr = cap.bits;
-    let inv = 1.0f32 / 255.0;
-    for i in 0..n {
-        let p = *ptr.add(i);
-        let r = ((p >> 16) & 0xFF) as f32 * inv;
-        let g = ((p >> 8) & 0xFF) as f32 * inv;
-        let b = (p & 0xFF) as f32 * inv;
-        raw[i] = [r, g, b];
-    }
-}
-
-/// 抓取失败时的合成渐变（深蓝到靛紫），保证玻璃仍有可见内容
-fn synthetic_fill(raw: &mut Vec<[f32; 3]>, w: usize, h: usize, seed: u64) {
-    raw.resize(w * h, [0.0; 3]);
-    let phase = (seed % 360) as f32 * 0.01745;
-    for y in 0..h {
-        let fy = y as f32 / h as f32;
-        for x in 0..w {
-            let fx = x as f32 / w as f32;
-            let r = 0.10 + 0.16 * (fx * 3.1 + phase).sin().abs();
-            let g = 0.13 + 0.18 * (fy * 2.7 + 0.6).sin().abs();
-            let b = 0.22 + 0.30 * ((fx + fy) * 1.9).sin().abs();
-            raw[y * w + x] = [r, g, b];
-        }
-    }
-}
-
-/// 稀疏校验和：用于判断背景在两次采样之间是否真的变化
-fn checksum_of(raw: &[[f32; 3]]) -> u64 {
-    let mut hash: u64 = 1469598103934665603;
-    let step = 29usize;
-    let mut i = 0usize;
-    while i < raw.len() {
-        let c = raw[i];
-        let r = (c[0] * 255.0) as u64 & 0xFF;
-        let g = (c[1] * 255.0) as u64 & 0xFF;
-        let b = (c[2] * 255.0) as u64 & 0xFF;
-        hash ^= r << 16 | g << 8 | b;
-        hash = hash.wrapping_mul(1099511628211);
-        i += step;
-    }
-    hash
-}
+// ========== 主循环 ==========
 
 fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
     unsafe {
@@ -280,15 +361,15 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
         let mut shown = false;
         let mut geom: Option<GeomCache> = None;
         let mut frame_dib: Option<Dib> = None;
-        let mut cap_dib: Option<Dib> = None;
+        let mut wp_slot: Option<Wallpaper> = None;
+        let mut wp_hash: u64 = 0;
         let mut cur_w = 0usize;
         let mut cur_h = 0usize;
         let mut cur_radius = -1.0f32;
         let mut dirty = true;
-        let mut last_capture = Instant::now() - Duration::from_secs(5);
+        let mut last_refresh = Instant::now() - Duration::from_secs(30);
         let mut last_version = u64::MAX;
         let mut last_rect = (i32::MIN, i32::MIN, 0, 0);
-        let mut checksum: u64 = 0;
         let mut last_ink = "";
         let mut announced_ready = false;
         let mut in_fallback = false;
@@ -326,14 +407,14 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
                     ShowWindow(hwnd, SW_HIDE);
                     shown = false;
                 }
-                Sleep(40);
+                Sleep(50);
                 continue;
             }
 
-            // 目标窗口位置
+            // 目标窗口位置与 DPI 缩放
             let mut rect = RECT::default();
             if GetWindowRect(target, &mut rect) == 0 {
-                Sleep(40);
+                Sleep(50);
                 continue;
             }
             let mut dpi = GetDpiForWindow(target);
@@ -367,24 +448,23 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
                     announced_ready = false;
                     report_fallback(&state, spec.label);
                 }
-                Sleep(160);
+                Sleep(200);
                 continue;
             }
 
-            // 尺寸变化：重建帧缓冲与抓取缓冲
+            // 尺寸变化：重建帧缓冲
             let size_changed = cur_w != bw || cur_h != bh;
             if size_changed {
                 frame_dib = None;
-                cap_dib = None;
                 frame_dib = Dib::create(bw, bh);
-                cap_dib = Dib::create(bw, bh);
-                if frame_dib.is_none() || cap_dib.is_none() {
+                if frame_dib.is_none() {
                     if shown {
                         ShowWindow(hwnd, SW_HIDE);
                         shown = false;
                     }
                     if !in_fallback {
                         in_fallback = true;
+                        announced_ready = false;
                         report_fallback(&state, spec.label);
                     }
                     Sleep(500);
@@ -414,82 +494,67 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
 
             // 位置/尺寸/Z 序同步：玻璃窗口紧贴在目标窗口之后（下方）
             let moved = last_rect != (gx, gy, bw as i32, bh as i32);
-            let now = Instant::now();
-            let interval = Duration::from_millis(spec.capture_ms.max(100));
-            let due = dirty || now.duration_since(last_capture) >= interval;
-
             if moved || !shown {
-                SetWindowPos(
-                    hwnd,
-                    target,
-                    gx,
-                    gy,
-                    bw as i32,
-                    bh as i32,
-                    SWP_NOACTIVATE,
-                );
+                SetWindowPos(hwnd, target, gx, gy, bw as i32, bh as i32, SWP_NOACTIVATE);
                 last_rect = (gx, gy, bw as i32, bh as i32);
                 if !shown {
                     ShowWindow(hwnd, SW_SHOWNA);
                     shown = true;
                 }
                 dirty = true;
-            } else if due {
-                // 周期性重排 Z 序，防止目标窗口被激活后脱离
-                SetWindowPos(
-                    hwnd,
-                    target,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
             }
 
-            if !due {
-                Sleep(12);
+            // 壁纸快照：低频刷新（壁纸基本静止），变化时才触发重绘
+            let now = Instant::now();
+            let refresh_ms = spec.capture_ms.max(500);
+            if now.duration_since(last_refresh) >= Duration::from_millis(refresh_ms) {
+                last_refresh = now;
+                let ok = capture_wallpaper(&mut wp_slot);
+                let mut hash = 0u64;
+                if ok {
+                    if let Some(wp) = wp_slot.as_ref() {
+                        if wp.ok {
+                            hash = wallpaper_checksum(wp);
+                        }
+                    }
+                }
+                if hash != wp_hash {
+                    wp_hash = hash;
+                    dirty = true;
+                } else if !dirty {
+                    // 壁纸没变化：跳过重绘，保持低占用
+                    Sleep(24);
+                    continue;
+                }
+            } else if !dirty {
+                Sleep(24);
                 continue;
             }
-            last_capture = now;
 
-            // 1) 抓取屏幕区域（SRCCOPY 不带 CAPTUREBLT：分层玻璃窗口自动被排除在捕获之外）
-            let captured;
-            {
-                let cap = match cap_dib.as_ref() {
-                    Some(c) => c,
-                    None => {
-                        Sleep(50);
-                        continue;
-                    }
-                };
-                let screen = GetDC(null_mut());
-                if screen.is_null() {
-                    synthetic_fill(&mut raw, bw, bh, version);
-                    captured = false;
-                } else {
-                    let ok = BitBlt(cap.dc, 0, 0, bw as i32, bh as i32, screen, gx, gy, SRCCOPY);
-                    ReleaseDC(null_mut(), screen);
-                    if ok == 0 {
-                        synthetic_fill(&mut raw, bw, bh, version);
-                        captured = false;
-                    } else {
-                        GdiFlush();
-                        read_raw(cap, &mut raw);
-                        captured = true;
+            // 还没拿到壁纸快照时先抓一次
+            if wp_slot.is_none() {
+                capture_wallpaper(&mut wp_slot);
+                if let Some(wp) = wp_slot.as_ref() {
+                    if wp.ok {
+                        wp_hash = wallpaper_checksum(wp);
                     }
                 }
             }
 
-            // 2) 背景未变化且参数未变：跳过着色
-            let sum = checksum_of(&raw);
-            if !dirty && captured && sum == checksum {
-                continue;
+            // 从壁纸快照裁剪当前玻璃区域；抓取失败用合成渐变
+            let have_wallpaper = match wp_slot.as_ref() {
+                Some(wp) if wp.ok => {
+                    sample_wallpaper(wp, gx, gy, bw, bh, &mut raw);
+                    true
+                }
+                _ => false,
+            };
+            if !have_wallpaper {
+                synthetic_fill(&mut raw, bw, bh, version);
             }
-            checksum = sum;
 
-            // 3) 模糊
-            let blur_r = (glass_cfg.blur * 22.0 * scale).round() as usize;
+            // 模糊（半径与“模糊强度”成正比，默认只做轻微柔化以保持通透）
+            let blur_r = (glass_cfg.blur * 8.0 * scale).round() as usize;
             if blur_r > 0 {
                 blurred = shader::box_blur(&raw, bw, bh, blur_r);
             } else {
@@ -497,7 +562,7 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
                 blurred.extend_from_slice(&raw);
             }
 
-            // 4) 自动文字颜色：中央区域平均亮度，带滞回（>0.50 深色字，<0.42 浅色字）
+            // 自动文字颜色：窗口中央区域平均亮度，带滞回（>0.50 深色字，<0.42 浅色字）
             let lum = shader::average_luminance(&raw, bw, bh, margin as usize);
             let ink = if lum > 0.50 {
                 "dark"
@@ -513,7 +578,7 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
                 report_ink(&state, spec.label, ink);
             }
 
-            // 5) CPU 着色
+            // CPU 着色
             let cache = match geom.as_ref() {
                 Some(g) => g,
                 None => {
@@ -526,6 +591,7 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
             let params = RenderParams {
                 clarity: glass_cfg.clarity,
                 refract_px: glass_cfg.refract * scale,
+                edge_px: (glass_cfg.edge * scale).max(1.0),
                 dispersion: glass_cfg.dispersion,
                 highlight: glass_cfg.highlight,
                 shadow: glass_cfg.shadow,
@@ -533,7 +599,7 @@ fn run_surface(state: Arc<AppState>, spec: SurfaceSpec) {
             };
             shader::render(cache, &blurred, &params, &mut frame_out);
 
-            // 6) 提交分层窗口
+            // 提交分层窗口
             let frame = match frame_dib.as_ref() {
                 Some(f) => f,
                 None => continue,

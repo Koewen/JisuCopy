@@ -7,8 +7,8 @@ const appWindow = getCurrentWindow();
 
 const PRESETS = {
   liquid: {
-    preset: 'liquid', clarity: 0.90, blur: 0.50, refract: 30, edge: 24,
-    dispersion: 0.30, highlight: 0.80, shadow: 0.30, tint: '#FFFFFF', radius: 12,
+    preset: 'liquid', clarity: 0.95, blur: 0.35, refract: 30, edge: 24,
+    dispersion: 0.28, highlight: 0.75, shadow: 0.30, tint: '#FFFFFF', radius: 12,
   },
   frosted: {
     preset: 'frosted', clarity: 0.75, blur: 1.00, refract: 6, edge: 10,

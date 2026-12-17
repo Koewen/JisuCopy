@@ -223,7 +223,16 @@ extern "system" {
     pub fn GetWindowDisplayAffinity(hWnd: HWND, pdwAffinity: *mut DWORD) -> BOOL;
     pub fn GetDpiForWindow(hWnd: HWND) -> UINT;
     pub fn GetShellWindow() -> HWND;
+    pub fn PrintWindow(hWnd: HWND, hdcBlt: HDC, nFlags: UINT) -> BOOL;
+    pub fn FindWindowExW(
+        hWndParent: HWND,
+        hWndChildAfter: HWND,
+        lpszClass: *const u16,
+        lpszWindow: *const u16,
+    ) -> HWND;
 }
+
+pub const PW_RENDERFULLCONTENT: UINT = 0x0000_0002;
 
 pub type HMENU = *mut c_void;
 
