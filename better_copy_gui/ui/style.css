@@ -1,8 +1,10 @@
-/* ========== 主题变量（深色为默认，浅色跟随系统） ========== */
+/* ========== 主题变量（深色为默认；data-theme 由设置/系统驱动，data-ink 由玻璃亮度驱动） ========== */
 :root {
   color-scheme: dark;
-  /* 背景与文字 */
-  --bg: rgba(17, 20, 28, 0.72);
+  /* 圆角（与原生玻璃形状保持一致，由脚本按设置更新） */
+  --radius: 12px;
+  /* 背景与文字（非原生玻璃时的半透明兜底） */
+  --bg: rgba(17, 20, 28, 0.86);
   --text: #e6edf7;
   --text-dim: #9aa7bd;
   --text-mute: #6b7789;
@@ -30,14 +32,13 @@
   --btn-text: #e6edf7;
   --btn-border: rgba(255, 255, 255, 0.12);
   /* 错误浮层 */
-  --error-bg: rgba(46, 16, 18, 0.96);
+  --error-bg: rgba(46, 16, 18, 0.92);
   --error-border: rgba(248, 113, 113, 0.35);
   --error-title: #fca5a5;
   --error-text: #fecaca;
-  /* 遮罩 */
+  /* 遮罩与冲突提示底板 */
   --overlay-bg: rgba(15, 18, 25, 0.78);
-  /* 冲突提示相关的实色底板与提示标签 */
-  --overlay-solid: #12151d;
+  --overlay-solid: rgba(18, 22, 32, 0.86);
   --warn-bg: rgba(245, 158, 11, 0.18);
   --warn-text: #fbbf24;
   --warn-border: rgba(245, 158, 11, 0.35);
@@ -47,43 +48,78 @@
   --font-num: "Consolas", "Cascadia Mono", "Microsoft YaHei UI", monospace;
 }
 
-/* 跟随系统浅色模式 */
-@media (prefers-color-scheme: light) {
-  :root {
-    color-scheme: light;
-    --bg: rgba(248, 250, 252, 0.86);
-    --text: #0f172a;
-    --text-dim: #475569;
-    --text-mute: #94a3b8;
-    --card-bg: rgba(255, 255, 255, 0.72);
-    --card-border: rgba(15, 23, 42, 0.08);
-    --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
-    --accent-start: #10b981;
-    --accent-end: #34d399;
-    --accent-text: #059669;
-    --glow: rgba(16, 185, 129, 0.30);
-    --track: rgba(15, 23, 42, 0.08);
-    --graph-bg: rgba(255, 255, 255, 0.6);
-    --graph-border: rgba(15, 23, 42, 0.08);
-    --graph-grid: rgba(15, 23, 42, 0.07);
-    --graph-line: #10b981;
-    --graph-fill-top: rgba(16, 185, 129, 0.28);
-    --graph-fill-bottom: rgba(16, 185, 129, 0.02);
-    --btn-bg: rgba(15, 23, 42, 0.06);
-    --btn-bg-hover: rgba(15, 23, 42, 0.12);
-    --btn-text: #0f172a;
-    --btn-border: rgba(15, 23, 42, 0.12);
-    --error-bg: #fef2f2;
-    --error-border: rgba(185, 28, 28, 0.25);
-    --error-title: #b91c1c;
-    --error-text: #7f1d1d;
-    --overlay-bg: rgba(241, 245, 249, 0.88);
-    --overlay-solid: #f8fafc;
-    --warn-bg: #fef3c7;
-    --warn-text: #b45309;
-    --warn-border: rgba(180, 83, 9, 0.22);
-    --primary-text: #ffffff;
-  }
+/* 浅色主题（data-theme=light；跟随系统由脚本解析后写入） */
+html[data-theme="light"] {
+  color-scheme: light;
+  --bg: rgba(248, 250, 252, 0.88);
+  --text: #0f172a;
+  --text-dim: #475569;
+  --text-mute: #94a3b8;
+  --card-bg: rgba(255, 255, 255, 0.62);
+  --card-border: rgba(15, 23, 42, 0.08);
+  --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  --accent-start: #10b981;
+  --accent-end: #34d399;
+  --accent-text: #059669;
+  --glow: rgba(16, 185, 129, 0.30);
+  --track: rgba(15, 23, 42, 0.08);
+  --graph-bg: rgba(255, 255, 255, 0.45);
+  --graph-border: rgba(15, 23, 42, 0.08);
+  --graph-grid: rgba(15, 23, 42, 0.07);
+  --graph-line: #10b981;
+  --graph-fill-top: rgba(16, 185, 129, 0.28);
+  --graph-fill-bottom: rgba(16, 185, 129, 0.02);
+  --btn-bg: rgba(15, 23, 42, 0.06);
+  --btn-bg-hover: rgba(15, 23, 42, 0.12);
+  --btn-text: #0f172a;
+  --btn-border: rgba(15, 23, 42, 0.12);
+  --error-bg: rgba(254, 242, 242, 0.94);
+  --error-border: rgba(185, 28, 28, 0.25);
+  --error-title: #b91c1c;
+  --error-text: #7f1d1d;
+  --overlay-bg: rgba(241, 245, 249, 0.86);
+  --overlay-solid: rgba(248, 250, 252, 0.88);
+  --warn-bg: #fef3c7;
+  --warn-text: #b45309;
+  --warn-border: rgba(180, 83, 9, 0.22);
+  --primary-text: #ffffff;
+}
+
+/* 玻璃上的文字随背后明暗自动切换（Atrium 的双阈值墨色）；放在主题之后以覆盖文字/控件色 */
+html[data-ink="light"] {
+  --text: rgba(255, 255, 255, 0.96);
+  --text-dim: rgba(255, 255, 255, 0.76);
+  --text-mute: rgba(255, 255, 255, 0.56);
+  --card-bg: rgba(255, 255, 255, 0.10);
+  --card-border: rgba(255, 255, 255, 0.16);
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  --btn-bg: rgba(255, 255, 255, 0.14);
+  --btn-bg-hover: rgba(255, 255, 255, 0.22);
+  --btn-text: rgba(255, 255, 255, 0.96);
+  --btn-border: rgba(255, 255, 255, 0.20);
+  --track: rgba(255, 255, 255, 0.20);
+  --graph-bg: rgba(255, 255, 255, 0.05);
+  --graph-border: rgba(255, 255, 255, 0.12);
+  --graph-grid: rgba(255, 255, 255, 0.12);
+  --overlay-solid: rgba(18, 22, 32, 0.80);
+}
+
+html[data-ink="dark"] {
+  --text: rgba(17, 19, 23, 0.92);
+  --text-dim: rgba(17, 19, 23, 0.66);
+  --text-mute: rgba(17, 19, 23, 0.46);
+  --card-bg: rgba(0, 0, 0, 0.05);
+  --card-border: rgba(0, 0, 0, 0.09);
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  --btn-bg: rgba(0, 0, 0, 0.06);
+  --btn-bg-hover: rgba(0, 0, 0, 0.11);
+  --btn-text: rgba(17, 19, 23, 0.92);
+  --btn-border: rgba(0, 0, 0, 0.12);
+  --track: rgba(0, 0, 0, 0.12);
+  --graph-bg: rgba(255, 255, 255, 0.30);
+  --graph-border: rgba(0, 0, 0, 0.08);
+  --graph-grid: rgba(0, 0, 0, 0.08);
+  --overlay-solid: rgba(248, 250, 252, 0.86);
 }
 
 /* ========== 基础重置 ========== */
@@ -108,9 +144,16 @@ html, body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  border-radius: 10px;
+  border-radius: var(--radius);
   border: 1px solid var(--card-border);
   box-shadow: var(--card-shadow);
+}
+
+/* 原生实时折射玻璃已绘制圆角、描边与投影，网页层仅保留圆角裁切并保持透明 */
+html[data-glass="native"] .window-container {
+  border-color: transparent;
+  box-shadow: none;
+  background: transparent;
 }
 
 .window-content {
@@ -124,6 +167,10 @@ html, body {
   background: var(--bg);
   overflow: hidden;
   user-select: none;
+}
+
+html[data-glass="native"] .window-content {
+  background: transparent;
 }
 
 /* ========== 准备视图 ========== */
@@ -327,6 +374,34 @@ html, body {
   background: var(--btn-bg-hover);
 }
 
+/* 设置齿轮按钮：紧凑的图标按钮，打开设置窗口 */
+.gear-btn {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--btn-text);
+  background: var(--btn-bg);
+  border: 1px solid var(--btn-border);
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.25s ease;
+}
+
+.gear-btn:hover {
+  background: var(--btn-bg-hover);
+  transform: rotate(45deg);
+}
+
+.gear-btn:active {
+  transform: rotate(45deg) scale(0.92);
+}
+
 /* 活动任务列表（备用） */
 .jobs-list {
   flex: 1;
@@ -350,7 +425,7 @@ html, body {
   gap: 5px;
   padding: 10px 14px;
   background: var(--overlay-solid);
-  border-radius: 10px;
+  border-radius: var(--radius);
   overflow: hidden;
 }
 

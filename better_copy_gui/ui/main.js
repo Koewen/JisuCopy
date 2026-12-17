@@ -1,7 +1,49 @@
 const { getCurrentWindow } = window.__TAURI__.window;
 const { listen, emit } = window.__TAURI__.event;
+const { invoke } = window.__TAURI__.core;
 
 const appWindow = getCurrentWindow();
+
+// 当前设置中的主题（system/light/dark），用于响应系统主题变化
+let currentTheme = 'system';
+
+function applyTheme(theme) {
+  currentTheme = theme || 'system';
+  const prefersLight = window.matchMedia('(prefers-color-scheme: light)').matches;
+  const light = currentTheme === 'light' || (currentTheme === 'system' && prefersLight);
+  document.documentElement.dataset.theme = light ? 'light' : 'dark';
+  // 纯色兜底或未收到玻璃亮度时，按主题给出初始文字色
+  if (!document.documentElement.dataset.inkSet) {
+    document.documentElement.dataset.ink = light ? 'dark' : 'light';
+  }
+  requestAnimationFrame(() => redrawSpeedGraph());
+}
+
+function applySettings(settings) {
+  if (!settings) return;
+  applyTheme(settings.theme);
+  const g = settings.glass || {};
+  if (typeof g.radius === 'number') {
+    document.documentElement.style.setProperty('--radius', `${g.radius}px`);
+  }
+  if (settings.auto_ink === false) {
+    const light = document.documentElement.dataset.theme === 'light';
+    document.documentElement.dataset.ink = light ? 'dark' : 'light';
+    delete document.documentElement.dataset.inkSet;
+  }
+  if (settings.render_mode === 'solid') {
+    document.documentElement.dataset.glass = 'solid';
+  }
+}
+
+// 玻璃背后的平均亮度驱动文字明暗：data-ink 供 CSS 覆盖 token，同时重绘速度曲线
+function applyInk(ink) {
+  document.documentElement.dataset.inkSet = '1';
+  if (document.documentElement.dataset.ink !== ink) {
+    document.documentElement.dataset.ink = ink;
+    requestAnimationFrame(() => redrawSpeedGraph());
+  }
+}
 
 // 速度曲线历史数据：每项为 { percent, speed }
 let speedHistory = [];
@@ -60,6 +102,18 @@ if (prepCancelBtn) {
   prepCancelBtn.addEventListener('click', async () => {
     try {
       await emit('copy-cancel');
+    } catch (e) {
+      console.error(e);
+    }
+  });
+}
+
+// 齿轮按钮：打开设置窗口
+const openSettingsBtn = document.getElementById('open-settings-btn');
+if (openSettingsBtn) {
+  openSettingsBtn.addEventListener('click', async () => {
+    try {
+      await invoke('open_settings');
     } catch (e) {
       console.error(e);
     }
@@ -264,7 +318,10 @@ window.addEventListener('resize', () => {
 const lightMedia = window.matchMedia('(prefers-color-scheme: light)');
 if (lightMedia.addEventListener) {
   lightMedia.addEventListener('change', () => {
-    redrawSpeedGraph();
+    // 仅在“跟随系统”时响应系统切换
+    if (currentTheme === 'system') {
+      applyTheme('system');
+    }
   });
 }
 
@@ -481,3 +538,29 @@ listen('indexing-progress', (event) => {
 // 启动时先按当前尺寸初始化画布
 resizeCanvas();
 redrawSpeedGraph();
+
+// ========== 设置与玻璃状态初始化 ==========
+listen('settings-changed', (event) => applySettings(event.payload));
+listen('glass-ink', (event) => applyInk(event.payload));
+listen('glass-ready', () => {
+  document.documentElement.dataset.glass = 'native';
+  requestAnimationFrame(() => redrawSpeedGraph());
+});
+listen('glass-fallback', () => {
+  document.documentElement.dataset.glass = 'solid';
+  requestAnimationFrame(() => redrawSpeedGraph());
+});
+(async () => {
+  try {
+    const settings = await invoke('get_settings');
+    applySettings(settings);
+    if (settings && settings.render_mode === 'solid') {
+      document.documentElement.dataset.glass = 'solid';
+    }
+  } catch (e) {
+    const prefersLight = window.matchMedia('(prefers-color-scheme: light)').matches;
+    document.documentElement.dataset.theme = prefersLight ? 'light' : 'dark';
+    document.documentElement.dataset.ink = prefersLight ? 'dark' : 'light';
+    document.documentElement.dataset.glass = 'solid';
+  }
+})();

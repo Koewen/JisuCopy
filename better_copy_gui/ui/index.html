@@ -4,6 +4,14 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>极速复制</title>
+  <script>
+    // 首帧前按系统主题初始化，避免闪烁；稍后由设置覆盖
+    (function () {
+      var light = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+      document.documentElement.dataset.theme = light ? 'light' : 'dark';
+      document.documentElement.dataset.ink = light ? 'dark' : 'light';
+    })();
+  </script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -58,6 +66,7 @@
           </div>
           <div class="meta-right">
             <span id="status-msg">等待中……</span>
+            <button class="gear-btn" id="open-settings-btn" title="设置">&#9881;</button>
             <button class="mini-cancel-btn" id="cancel-btn">取消</button>
           </div>
         </div>

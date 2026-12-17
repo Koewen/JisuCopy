@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BetterCopy 设置</title>
+  <script>
+    (function () {
+      var light = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+      document.documentElement.dataset.theme = light ? 'light' : 'dark';
+      document.documentElement.dataset.ink = light ? 'dark' : 'light';
+    })();
+  </script>
+  <link rel="stylesheet" href="settings.css">
+</head>
+<body>
+  <div class="app">
+    <!-- 左侧导航 -->
+    <aside class="sidebar">
+      <div class="sidebar-title" data-tauri-drag-region>
+        <span class="logo-dot"></span>
+        <span>BetterCopy</span>
+      </div>
+      <nav class="nav">
+        <button class="nav-item active" data-page="material"><span class="nav-ico">◈</span>材质</button>
+        <button class="nav-item" data-page="appearance"><span class="nav-ico">◐</span>外观</button>
+        <button class="nav-item" data-page="window"><span class="nav-ico">▣</span>窗口</button>
+        <button class="nav-item" data-page="about"><span class="nav-ico">ⓘ</span>关于</button>
+      </nav>
+      <div class="sidebar-foot">
+        <button class="ghost-btn" id="reset-btn">恢复默认</button>
+      </div>
+    </aside>
+
+    <!-- 右侧内容 -->
+    <main class="content">
+      <header class="titlebar" data-tauri-drag-region>
+        <span class="page-title" id="page-title">材质</span>
+        <button class="close-btn" id="close-btn" title="关闭">✕</button>
+      </header>
+
+      <!-- 材质 -->
+      <section class="page active" id="page-material">
+        <div class="preset-row">
+          <button class="preset-card" data-preset="liquid">
+            <span class="preset-name">液态</span>
+            <span class="preset-desc">强折射 · 通透玻璃</span>
+          </button>
+          <button class="preset-card" data-preset="frosted">
+            <span class="preset-name">磨砂</span>
+            <span class="preset-desc">高模糊 · 柔和哑光</span>
+          </button>
+        </div>
+
+        <div class="group">
+          <div class="group-title">光学参数</div>
+          <div class="slider-row">
+            <label>通透度</label>
+            <input type="range" id="clarity" min="0" max="1" step="0.01" data-key="clarity">
+            <output id="clarity-val"></output>
+          </div>
+          <div class="slider-row">
+            <label>模糊强度</label>
+            <input type="range" id="blur" min="0" max="1" step="0.01" data-key="blur">
+            <output id="blur-val"></output>
+          </div>
+          <div class="slider-row">
+            <label>折射强度</label>
+            <input type="range" id="refract" min="0" max="60" step="1" data-key="refract">
+            <output id="refract-val"></output>
+          </div>
+          <div class="slider-row">
+            <label>边缘宽度</label>
+            <input type="range" id="edge" min="0" max="48" step="1" data-key="edge">
+            <output id="edge-val"></output>
+          </div>
+          <div class="slider-row">
+            <label>色散</label>
+            <input type="range" id="dispersion" min="0" max="0.8" step="0.01" data-key="dispersion">
+            <output id="dispersion-val"></output>
+          </div>
+          <div class="slider-row">
+            <label>边缘高光</label>
+            <input type="range" id="highlight" min="0" max="1" step="0.01" data-key="highlight">
+            <output id="highlight-val"></output>
+          </div>
+          <div class="slider-row">
+            <label>外投影</label>
+            <input type="range" id="shadow" min="0" max="1" step="0.01" data-key="shadow">
+            <output id="shadow-val"></output>
+          </div>
+          <div class="slider-row">
+            <label>圆角</label>
+            <input type="range" id="radius" min="8" max="28" step="1" data-key="radius">
+            <output id="radius-val"></output>
+          </div>
+        </div>
+
+        <div class="group">
+          <div class="group-title">色调</div>
+          <div class="swatch-row" id="swatch-row">
+            <button class="swatch active" data-color="#FFFFFF" style="--sw:#FFFFFF" title="白色"></button>
+            <button class="swatch" data-color="#E8F0FF" style="--sw:#E8F0FF" title="清蓝"></button>
+            <button class="swatch" data-color="#EAF7F0" style="--sw:#EAF7F0" title="薄荷"></button>
+            <button class="swatch" data-color="#FFF3E6" style="--sw:#FFF3E6" title="暖杏"></button>
+            <button class="swatch" data-color="#F3ECFF" style="--sw:#F3ECFF" title="淡紫"></button>
+            <button class="swatch" data-color="#F5F5FA" style="--sw:#F5F5FA" title="灰白"></button>
+            <label class="swatch custom-swatch" title="自定义颜色">
+              <input type="color" id="tint-custom" value="#FFFFFF">
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- 外观 -->
+      <section class="page" id="page-appearance">
+        <div class="group">
+          <div class="group-title">主题</div>
+          <div class="segmented" id="theme-seg">
+            <button data-value="system">跟随系统</button>
+            <button data-value="light">浅色</button>
+            <button data-value="dark">深色</button>
+          </div>
+        </div>
+        <div class="group">
+          <div class="row-between">
+            <div>
+              <div class="row-title">自动文字颜色</div>
+              <div class="row-desc">根据玻璃背后的明暗自动切换深色或浅色文字</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="auto-ink"><span class="slider"></span></label>
+          </div>
+        </div>
+        <div class="group">
+          <div class="group-title">渲染模式</div>
+          <div class="segmented" id="render-seg">
+            <button data-value="auto">自动（原生折射玻璃）</button>
+            <button data-value="solid">纯色兜底</button>
+          </div>
+          <div class="hint">“自动”使用原生实时折射玻璃；在不支持的系统或远程桌面中会自动退回纯色。</div>
+        </div>
+      </section>
+
+      <!-- 窗口 -->
+      <section class="page" id="page-window">
+        <div class="group">
+          <div class="row-between">
+            <div>
+              <div class="row-title">开机自启动</div>
+              <div class="row-desc">复制/移动完成后由系统计划任务静默启动</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="autostart"><span class="slider"></span></label>
+          </div>
+        </div>
+        <div class="group">
+          <div class="group-title">快捷操作</div>
+          <div class="action-row">
+            <button class="primary-btn" id="preview-btn">预览主窗口</button>
+            <button class="ghost-btn wide" id="shortcut-btn">重建桌面快捷方式</button>
+          </div>
+          <div class="hint" id="shortcut-hint">桌面图标“BetterCopy 设置”双击即可打开本页面。</div>
+        </div>
+      </section>
+
+      <!-- 关于 -->
+      <section class="page" id="page-about">
+        <div class="about-card">
+          <div class="about-name">BetterCopy</div>
+          <div class="about-ver">版本 <span id="about-version">—</span></div>
+          <p class="about-text">基于 Rust + Tauri 的极速文件复制工具，界面采用原生实时折射玻璃（液态玻璃）。</p>
+          <p class="about-text">玻璃着色器与交互设计参考 <a href="https://github.com/wynter-yaxley/atrium-desktop" target="_blank" rel="noreferrer">atrium-desktop</a>（MIT License）。</p>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="settings.js"></script>
+</body>
+</html>

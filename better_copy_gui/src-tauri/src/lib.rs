@@ -1,9 +1,13 @@
+mod glass;
+mod settings;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{Manager, Emitter, Listener};
+use settings::{AppState, Settings};
 
 /// 复制开始事件载荷
 #[derive(Clone, serde::Serialize)]
@@ -81,7 +85,7 @@ enum Job {
 
 /// 把进度窗口放到鼠标所在显示器的右下角，保证不超出该显示器的边界。
 /// 找不到鼠标所在显示器时退回当前显示器或主显示器。
-fn position_on_active_monitor(window: &tauri::WebviewWindow) {
+pub(crate) fn position_on_active_monitor(window: &tauri::WebviewWindow) {
     const MARGIN_RIGHT: i32 = 24;
     const MARGIN_BOTTOM: i32 = 72; // 预留底部任务栏的高度
     let win_size = match window.outer_size() {
@@ -119,26 +123,91 @@ fn position_on_active_monitor(window: &tauri::WebviewWindow) {
     let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
 }
 
+/// 显示设置窗口（不存在则忽略）；双击桌面“BetterCopy 设置”图标或主窗口齿轮按钮都会走到这里
+pub(crate) fn show_settings_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("settings") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+  let start_settings = std::env::args().any(|a| a == "--settings");
   tauri::Builder::default()
-    .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        if let Some(window) = app.get_webview_window("main") {
+    .plugin(tauri_plugin_single_instance::init(move |app, args, _cwd| {
+        if args.iter().any(|a| a == "--settings") {
+            show_settings_window(app);
+        } else if let Some(window) = app.get_webview_window("main") {
             position_on_active_monitor(&window);
             let _ = window.show();
             let _ = window.set_focus();
         }
     }))
-    .setup(|app| {
+    .invoke_handler(tauri::generate_handler![
+        settings::get_settings,
+        settings::update_settings,
+        settings::reset_settings,
+        settings::open_settings,
+        settings::close_settings,
+        settings::preview_main_window,
+        settings::rebuild_desktop_shortcut,
+        settings::get_autostart,
+        settings::set_autostart
+    ])
+    .setup(move |app| {
       let app_handle = app.handle().clone();
       let window = app.get_webview_window("main").unwrap();
 
-      #[cfg(target_os = "windows")]
+      // ========== 玻璃设置与共享状态 ==========
+      let mut initial: Settings = settings::load_settings(&app_handle);
+      initial.clamp();
+      let state = Arc::new(AppState {
+          app: app_handle.clone(),
+          settings: std::sync::RwLock::new(initial),
+          version: AtomicU64::new(1),
+      });
+      app.manage(state.clone());
+
+      // ========== 设置窗口（默认隐藏，--settings 或点击齿轮/桌面图标时显示） ==========
+      let settings_win = tauri::WebviewWindowBuilder::new(
+          app,
+          "settings",
+          tauri::WebviewUrl::App("settings.html".into()),
+      )
+      .title("BetterCopy 设置")
+      .inner_size(760.0, 600.0)
+      .min_inner_size(680.0, 520.0)
+      .resizable(true)
+      .decorations(false)
+      .transparent(true)
+      .visible(false)
+      .center()
+      .build()?;
       {
-          // 优先使用云母（Mica）材质，失败时退回模糊材质
-          if window_vibrancy::apply_mica(&window, None).is_err() {
-              let _ = window_vibrancy::apply_blur(&window, Some((15, 17, 23, 120)));
-          }
+          let sw = settings_win.clone();
+          settings_win.on_window_event(move |event| {
+              if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                  api.prevent_close();
+                  let _ = sw.hide();
+              }
+          });
+      }
+
+      // ========== 原生实时折射玻璃层（主窗口 + 设置窗口） ==========
+      glass::spawn_surface(state.clone(), glass::SurfaceSpec {
+          label: "main",
+          title: "极速复制",
+          capture_ms: 250,
+      });
+      glass::spawn_surface(state.clone(), glass::SurfaceSpec {
+          label: "settings",
+          title: "BetterCopy 设置",
+          capture_ms: 600,
+      });
+
+      if start_settings {
+          show_settings_window(&app_handle);
       }
 
       // 已移除托盘图标（无托盘版本）：完全隐蔽的常驻进程
