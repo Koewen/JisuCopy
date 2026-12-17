@@ -289,7 +289,6 @@ pub fn run() {
                                       bytes_copied: 0,
                                       failures: vec![],
                                       was_cancelled: true,
-                              skipped: 0,
                                       skipped: 0,
                                   });
                                   continue;
