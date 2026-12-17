@@ -25,6 +25,44 @@ pub struct CopyItem {
     pub creation_time: u64,
     pub last_access_time: u64,
     pub last_write_time: u64,
+    /// 目标文件已存在时是否允许覆盖（由冲突处理结果决定）
+    pub overwrite: bool,
+}
+
+/// 目标位置已存在同名文件时的冲突记录
+#[derive(Debug, Clone)]
+pub struct Conflict {
+    pub src_path: PathBuf,
+    pub dest_path: PathBuf,
+    pub src_size: u64,
+    pub dest_size: u64,
+    /// 源文件最后修改时间（Unix 毫秒，用于界面比较新旧）
+    pub src_time_ms: u64,
+    /// 目标文件最后修改时间（Unix 毫秒）
+    pub dest_time_ms: u64,
+    /// 源文件原始时间戳（复制完成后用于还原目标文件时间）
+    pub creation_time: u64,
+    pub last_access_time: u64,
+    pub last_write_time: u64,
+}
+
+/// 用户在冲突提示中的选择
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictAction {
+    /// 替换目标中的文件
+    Overwrite,
+    /// 跳过该文件
+    Skip,
+    /// 保留两者（新文件使用“ - 副本”命名）
+    KeepBoth,
+}
+
+/// 冲突处理结果统计
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ResolveResult {
+    pub overwritten: usize,
+    pub skipped: usize,
+    pub kept_both: usize,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -35,6 +73,13 @@ pub struct WorkList {
     pub total_files: usize,
     pub total_bytes: u64,
     pub skipped_links: Vec<(PathBuf, String)>,
+    /// 目标位置已存在同名文件、等待用户决定的文件列表（尚未计入总数）
+    pub conflicts: Vec<Conflict>,
+}
+
+/// 把 Windows FILETIME（自 1601-01-01 起的 100 纳秒数）转换为 Unix 毫秒时间戳
+fn filetime_to_unix_ms(ft: u64) -> u64 {
+    (ft / 10_000).saturating_sub(11_644_473_600_000)
 }
 
 /// 把路径转换为 Windows 长路径格式（以 \\?\ 为前缀），
@@ -129,6 +174,7 @@ fn walk_dir(
                 creation_time,
                 last_access_time,
                 last_write_time,
+                overwrite: false,
             });
             if let Some(cb) = progress_callback {
                 cb(work_list.total_files);
@@ -136,6 +182,25 @@ fn walk_dir(
             walk_dir(&src_path, &dest_path, work_list, cancel_flag, progress_callback)?;
         } else {
             let size = metadata.len();
+            // 目标位置已存在同名文件：先记录为冲突，等用户决定覆盖/跳过/保留两者
+            if let Ok(dest_meta) = fs::symlink_metadata(&dest_path) {
+                let dest_time = dest_meta.last_write_time();
+                work_list.conflicts.push(Conflict {
+                    src_path: src_path.clone(),
+                    dest_path: dest_path.clone(),
+                    src_size: size,
+                    dest_size: dest_meta.len(),
+                    src_time_ms: filetime_to_unix_ms(last_write_time),
+                    dest_time_ms: filetime_to_unix_ms(dest_time),
+                    creation_time,
+                    last_access_time,
+                    last_write_time,
+                });
+                if let Some(cb) = progress_callback {
+                    cb(work_list.total_files);
+                }
+                continue;
+            }
             let item = CopyItem {
                 src_path,
                 dest_path,
@@ -146,6 +211,7 @@ fn walk_dir(
                 creation_time,
                 last_access_time,
                 last_write_time,
+                overwrite: false,
             };
             work_list.total_files += 1;
             work_list.total_bytes += size;
@@ -232,6 +298,7 @@ pub fn build_work_list(
                 creation_time,
                 last_access_time,
                 last_write_time,
+                overwrite: false,
             });
             if let Some(cb) = progress_callback {
                 cb(work_list.total_files);
@@ -239,6 +306,25 @@ pub fn build_work_list(
             walk_dir(&src_long, &target_dest, &mut work_list, cancel_flag, progress_callback)?;
         } else {
             let size = metadata.len();
+            // 目标文件已存在：记录为冲突，等待用户决定
+            if let Ok(dest_meta) = fs::symlink_metadata(&target_dest) {
+                let dest_time = dest_meta.last_write_time();
+                work_list.conflicts.push(Conflict {
+                    src_path: src_long,
+                    dest_path: target_dest,
+                    src_size: size,
+                    dest_size: dest_meta.len(),
+                    src_time_ms: filetime_to_unix_ms(last_write_time),
+                    dest_time_ms: filetime_to_unix_ms(dest_time),
+                    creation_time,
+                    last_access_time,
+                    last_write_time,
+                });
+                if let Some(cb) = progress_callback {
+                    cb(work_list.total_files);
+                }
+                continue;
+            }
             let item = CopyItem {
                 src_path: src_long,
                 dest_path: target_dest,
@@ -249,6 +335,7 @@ pub fn build_work_list(
                 creation_time,
                 last_access_time,
                 last_write_time,
+                overwrite: false,
             };
             work_list.total_files += 1;
             work_list.total_bytes += size;
@@ -265,6 +352,79 @@ pub fn build_work_list(
     }
 
     Ok(work_list)
+}
+
+/// 根据用户的冲突选择，把冲突文件加入（或剔除出）工作列表，并更新总数。
+/// 覆盖的文件标记 overwrite=true；保留两者会生成不冲突的“ - 副本”文件名。
+pub fn apply_conflict_decisions(work_list: &mut WorkList, actions: &[ConflictAction]) -> ResolveResult {
+    let mut result = ResolveResult::default();
+    let conflicts: Vec<Conflict> = work_list.conflicts.drain(..).collect();
+
+    for (index, conflict) in conflicts.into_iter().enumerate() {
+        let action = actions.get(index).copied().unwrap_or(ConflictAction::Skip);
+        match action {
+            ConflictAction::Skip => {
+                result.skipped += 1;
+                continue;
+            }
+            ConflictAction::Overwrite => {
+                result.overwritten += 1;
+            }
+            ConflictAction::KeepBoth => {
+                result.kept_both += 1;
+            }
+        }
+
+        let (dest_path, overwrite) = match action {
+            ConflictAction::KeepBoth => (unique_copy_dest(&conflict.dest_path), false),
+            _ => (conflict.dest_path.clone(), true),
+        };
+        let src_wide = encode_wide_path(&conflict.src_path);
+        let dest_wide = encode_wide_path(&dest_path);
+        let size = conflict.src_size;
+        let item = CopyItem {
+            src_path: conflict.src_path,
+            dest_path,
+            src_wide,
+            dest_wide,
+            size,
+            is_dir: false,
+            creation_time: conflict.creation_time,
+            last_access_time: conflict.last_access_time,
+            last_write_time: conflict.last_write_time,
+            overwrite,
+        };
+
+        work_list.total_files += 1;
+        work_list.total_bytes += size;
+        if size < 1_048_576 {
+            work_list.small_files.push(item);
+        } else {
+            work_list.large_files.push(item);
+        }
+    }
+
+    result
+}
+
+/// 为“保留两者”生成不冲突的新文件名（追加“ - 副本”后缀，已存在则递增编号）
+fn unique_copy_dest(dest_path: &Path) -> PathBuf {
+    let parent = dest_path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = dest_path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = dest_path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let mut counter = 1u64;
+    loop {
+        let suffix = if counter == 1 {
+            " - 副本".to_string()
+        } else {
+            format!(" - 副本 ({})", counter)
+        };
+        let candidate = parent.join(format!("{}{}{}", stem, suffix, ext));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+        counter += 1;
+    }
 }
 
 #[derive(Debug, Default, Clone)]

@@ -28,6 +28,35 @@ struct ProgressPayload {
     current_file: String,
 }
 
+/// 冲突提示中的单个文件信息
+#[derive(Clone, serde::Serialize)]
+struct ConflictItemPayload {
+    name: String,
+    src_size: u64,
+    dest_size: u64,
+    /// 源文件最后修改时间（Unix 毫秒）
+    src_time: u64,
+    /// 目标文件最后修改时间（Unix 毫秒）
+    dest_time: u64,
+}
+
+/// 冲突询问事件载荷
+#[derive(Clone, serde::Serialize)]
+struct ConflictAskPayload {
+    items: Vec<ConflictItemPayload>,
+    total_files: usize,
+    total_bytes: u64,
+}
+
+/// 前端回传的冲突决定（按冲突顺序，与 items 一一对应）
+#[derive(Clone, serde::Deserialize)]
+struct ConflictDecisionPayload {
+    actions: Vec<String>,
+}
+
+/// 冲突决定共享状态：工作线程等待，事件监听线程写入
+type ConflictAnswerState = Arc<(Mutex<Option<Vec<String>>>, std::sync::Condvar)>;
+
 /// 任务结束事件载荷
 #[derive(Clone, serde::Serialize)]
 struct CompletePayload {
@@ -35,6 +64,7 @@ struct CompletePayload {
     bytes_copied: u64,
     failures: Vec<(String, String)>,
     was_cancelled: bool,
+    skipped: usize,
 }
 
 /// 后台任务队列中的任务类型
@@ -131,8 +161,21 @@ pub fn run() {
           let _ = window_hide.hide();
       });
 
+      // 冲突决定共享状态：前端点击“替换/跳过/保留两者”后通过事件回传
+      let conflict_answer: ConflictAnswerState = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+      let conflict_answer_listener = conflict_answer.clone();
+      let _id_conflict = app_handle.listen("conflict-decision", move |event| {
+          if let Ok(decision) = serde_json::from_str::<ConflictDecisionPayload>(event.payload()) {
+              let (lock, cv) = &*conflict_answer_listener;
+              let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+              *guard = Some(decision.actions);
+              cv.notify_all();
+          }
+      });
+
       let window_worker = window.clone();
       let cancel_flag_worker = cancel_flag.clone();
+      let conflict_answer_worker = conflict_answer.clone();
 
       // 启动后台工作线程，按顺序逐个处理任务队列中的复制/删除任务
       thread::spawn(move || {
@@ -170,7 +213,7 @@ pub fn run() {
                       };
 
                       // 遍历目录树，构建工作列表
-                      let work_list = match better_copy_core::walker::build_work_list(&sources, &dest, Some(&cancel_flag_worker), Some(&progress_cb)) {
+                      let mut work_list = match better_copy_core::walker::build_work_list(&sources, &dest, Some(&cancel_flag_worker), Some(&progress_cb)) {
                           Ok(wl) => wl,
                           Err(e) => {
                               let is_cancelled = e.kind() == std::io::ErrorKind::Interrupted || cancel_flag_worker.load(Ordering::SeqCst);
@@ -179,10 +222,80 @@ pub fn run() {
                                   bytes_copied: 0,
                                   failures: if is_cancelled { vec![] } else { vec![(dest.display().to_string(), format!("构建工作列表失败：{}", e))] },
                                   was_cancelled: is_cancelled,
+                                  skipped: 0,
                               });
                               continue;
                           }
                       };
+
+                      let mut skipped_count = 0usize;
+                      // 处理目标已存在的同名文件：弹出 Windows 风格冲突提示，等待用户选择
+                      if !work_list.conflicts.is_empty() {
+                          let items: Vec<ConflictItemPayload> = work_list.conflicts.iter().map(|c| ConflictItemPayload {
+                              name: c.src_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| c.src_path.display().to_string()),
+                              src_size: c.src_size,
+                              dest_size: c.dest_size,
+                              src_time: c.src_time_ms,
+                              dest_time: c.dest_time_ms,
+                          }).collect();
+                          let ask_payload = ConflictAskPayload {
+                              items,
+                              total_files: work_list.total_files,
+                              total_bytes: work_list.total_bytes,
+                          };
+                          // 清空上一轮遗留的决定，确保本轮等待的是新回答
+                          {
+                              let (lock, _cv) = &*conflict_answer_worker;
+                              let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                              *guard = None;
+                          }
+                          position_on_active_monitor(&window_worker);
+                          let _ = window_worker.show();
+                          let _ = window_worker.set_focus();
+                          let _ = window_worker.emit("conflict-ask", ask_payload);
+
+                          let mut answer: Option<Vec<String>> = None;
+                          {
+                              let (lock, cv) = &*conflict_answer_worker;
+                              let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                              loop {
+                                  if let Some(actions) = guard.take() {
+                                      answer = Some(actions);
+                                      break;
+                                  }
+                                  if cancel_flag_worker.load(Ordering::SeqCst) {
+                                      break;
+                                  }
+                                  let (g, _) = cv.wait_timeout(guard, Duration::from_millis(120)).unwrap_or_else(|e| e.into_inner());
+                                  guard = g;
+                              }
+                          }
+
+                          match answer {
+                              Some(actions) => {
+                                  // 前端回传的操作字符串映射为内部枚举；缺失项按跳过处理
+                                  let parsed: Vec<better_copy_core::walker::ConflictAction> = actions.iter().map(|a| match a.as_str() {
+                                      "overwrite" => better_copy_core::walker::ConflictAction::Overwrite,
+                                      "keepboth" => better_copy_core::walker::ConflictAction::KeepBoth,
+                                      _ => better_copy_core::walker::ConflictAction::Skip,
+                                  }).collect();
+                                  let resolved = better_copy_core::walker::apply_conflict_decisions(&mut work_list, &parsed);
+                                  skipped_count = resolved.skipped;
+                              }
+                              None => {
+                                  // 等待期间用户取消：直接结束本次任务
+                                  let _ = window_worker.emit("copy-complete", CompletePayload {
+                                      files_copied: 0,
+                                      bytes_copied: 0,
+                                      failures: vec![],
+                                      was_cancelled: true,
+                              skipped: 0,
+                                      skipped: 0,
+                                  });
+                                  continue;
+                              }
+                          }
+                      }
 
                       let total_files = work_list.total_files;
                       let _ = window_worker.emit("indexing-progress", total_files);
@@ -194,6 +307,7 @@ pub fn run() {
                               bytes_copied: 0,
                               failures: vec![],
                               was_cancelled: true,
+                              skipped: 0,
                           });
                           continue;
                       }
@@ -263,6 +377,7 @@ pub fn run() {
                               bytes_copied: 0,
                               failures: preflight_errors,
                               was_cancelled: false,
+                              skipped: 0,
                           });
                           continue;
                       }
@@ -273,6 +388,7 @@ pub fn run() {
                               bytes_copied: 0,
                               failures: vec![],
                               was_cancelled: true,
+                              skipped: 0,
                           });
                           continue;
                       }
@@ -402,6 +518,7 @@ pub fn run() {
                           bytes_copied: summary.bytes_copied,
                           failures: summary.failures.iter().map(|(p, e)| (p.display().to_string(), e.clone())).collect(),
                           was_cancelled,
+                          skipped: skipped_count,
                       });
                   }
                   Job::Delete { sources } => {
@@ -449,6 +566,7 @@ pub fn run() {
                                   bytes_copied: 0,
                                   failures: if is_cancelled { vec![] } else { vec![(first_source.display().to_string(), format!("构建删除列表失败：{}", e))] },
                                   was_cancelled: is_cancelled,
+                                  skipped: 0,
                               });
                               continue;
                           }
@@ -463,6 +581,7 @@ pub fn run() {
                               bytes_copied: 0,
                               failures: vec![],
                               was_cancelled: true,
+                              skipped: 0,
                           });
                           continue;
                       }
@@ -575,6 +694,7 @@ pub fn run() {
                           bytes_copied: summary.bytes_copied,
                           failures: summary.failures.iter().map(|(p, e)| (p.display().to_string(), e.clone())).collect(),
                           was_cancelled,
+                          skipped: 0,
                       });
                   }
               }

@@ -75,6 +75,99 @@ document.getElementById('error-close-btn').addEventListener('click', async () =>
   }
 });
 
+// 格式化文件大小
+function formatBytes(bytes) {
+  if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(2)} GB`;
+  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} 字节`;
+}
+
+// 将 Unix 毫秒时间戳格式化为“YYYY-MM-DD HH:mm”
+function formatDate(ms) {
+  if (!ms) return '未知时间';
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+// ========== 同名文件冲突提示 ==========
+let conflictItems = [];
+let conflictIndex = 0;
+let conflictActions = [];
+
+// 渲染当前待决定的冲突文件
+function showConflictItem() {
+  const item = conflictItems[conflictIndex];
+  if (!item) return;
+  document.getElementById('conflict-counter').innerText = `${conflictIndex + 1} / ${conflictItems.length}`;
+  const nameEl = document.getElementById('conflict-name');
+  nameEl.innerText = item.name;
+  nameEl.title = item.name;
+  document.getElementById('conflict-src').innerText = `源：${formatBytes(item.src_size)} · ${formatDate(item.src_time)}`;
+  document.getElementById('conflict-dest').innerText = `目标：${formatBytes(item.dest_size)} · ${formatDate(item.dest_time)}`;
+  const badge = document.getElementById('conflict-badge');
+  if (item.dest_time > item.src_time) {
+    badge.innerText = '目标较新';
+    badge.style.display = 'inline-block';
+  } else if (item.src_time > item.dest_time) {
+    badge.innerText = '源较新';
+    badge.style.display = 'inline-block';
+  } else {
+    badge.style.display = 'none';
+  }
+}
+
+// 提交全部冲突决定给后台
+function submitConflictActions() {
+  document.getElementById('conflict-overlay').style.display = 'none';
+  const actions = conflictActions.slice();
+  try {
+    emit('conflict-decision', { actions });
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+// 处理一次按钮点击
+function onConflictChoose(action) {
+  if (conflictIndex >= conflictItems.length) return;
+  const applyAll = document.getElementById('conflict-apply-all').checked;
+  if (applyAll) {
+    // 为剩余所有冲突应用同一操作
+    while (conflictActions.length < conflictItems.length) {
+      conflictActions.push(action);
+    }
+    conflictIndex = conflictItems.length;
+    submitConflictActions();
+  } else {
+    conflictActions.push(action);
+    conflictIndex += 1;
+    if (conflictIndex < conflictItems.length) {
+      showConflictItem();
+    } else {
+      submitConflictActions();
+    }
+  }
+}
+
+document.getElementById('conflict-overwrite-btn').addEventListener('click', () => onConflictChoose('overwrite'));
+document.getElementById('conflict-skip-btn').addEventListener('click', () => onConflictChoose('skip'));
+document.getElementById('conflict-keep-btn').addEventListener('click', () => onConflictChoose('keepboth'));
+
+// 接收后台的冲突询问
+listen('conflict-ask', (event) => {
+  const payload = event.payload || {};
+  conflictItems = payload.items || [];
+  conflictIndex = 0;
+  conflictActions = [];
+  if (conflictItems.length === 0) return;
+  // 默认勾选“为所有冲突执行此操作”，与系统对话框一致
+  document.getElementById('conflict-apply-all').checked = true;
+  showConflictItem();
+  document.getElementById('conflict-overlay').style.display = 'flex';
+});
+
 // 按设备像素比调整画布实际像素尺寸，避免高分屏下发虚
 function resizeCanvas() {
   const canvas = document.getElementById('speed-canvas');
@@ -264,6 +357,11 @@ listen('copy-start', (event) => {
   }
 
   document.getElementById('error-overlay').style.display = 'none';
+  // 重置上一轮遗留的冲突提示
+  conflictItems = [];
+  conflictIndex = 0;
+  conflictActions = [];
+  document.getElementById('conflict-overlay').style.display = 'none';
 });
 
 // 进度更新事件
@@ -325,10 +423,12 @@ listen('copy-progress', (event) => {
 
 // 任务完成事件
 listen('copy-complete', (event) => {
-  const { files_copied, bytes_copied, failures, was_cancelled } = event.payload;
+  const { files_copied, bytes_copied, failures, was_cancelled, skipped } = event.payload;
 
   document.getElementById('preparing-view').style.display = 'none';
   document.getElementById('dashboard').style.display = 'flex';
+  document.getElementById('conflict-overlay').style.display = 'none';
+  const skippedCount = skipped || 0;
 
   if (failures && failures.length > 0) {
     const errorList = document.getElementById('error-list');
@@ -353,7 +453,7 @@ listen('copy-complete', (event) => {
       }
     }, 1500);
   } else {
-    document.getElementById('status-msg').innerText = '完成';
+    document.getElementById('status-msg').innerText = skippedCount > 0 ? `完成（跳过 ${skippedCount} 个）` : '完成';
     document.getElementById('cancel-btn').style.display = 'none';
     document.getElementById('progress-percent').innerText = '100%';
     const fill = document.getElementById('progress-fill');

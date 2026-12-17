@@ -12,7 +12,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, FILE
 use windows::Win32::Storage::FileSystem::{
     CopyFileExW, CreateFileW, DeleteFileW, MoveFileExW, SetFileTime,
     LPPROGRESS_ROUTINE_CALLBACK_REASON, MOVEFILE_COPY_ALLOWED,
-    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+    MOVEFILE_WRITE_THROUGH, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
@@ -250,20 +250,54 @@ unsafe extern "system" fn copy_progress_routine(
     0 // 返回 PROGRESS_CONTINUE：继续复制
 }
 
+/// 生成覆盖前备份旧文件的临时文件名（与目标同目录，同卷改名瞬时完成）
+fn make_backup_path_wide(dest_wide: &[u16]) -> Vec<u16> {
+    static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut path: Vec<u16> = dest_wide[..dest_wide.len().saturating_sub(1)].to_vec();
+    let suffix = format!(".bc_old_{}_{}", std::process::id(), seq);
+    path.extend(suffix.encode_utf16());
+    path.push(0);
+    path
+}
+
 /// 使用 Win32 CopyFileExW 复制单个文件，大文件启用无缓冲写入。
 /// 接收遍历阶段预先编码好的宽字符路径，避免在复制热路径上重复编码。
 /// 遇到共享冲突或文件锁定时按退避策略重试，重试前回滚字节计数并清理半成品。
+/// 覆盖模式先备份旧目标，成功后再删除备份，失败则清理半成品并还原旧文件。
 fn copy_file_win32(
     src_wide: &[u16],
     dest_wide: &[u16],
     size: u64,
     global_state: &ProgressState,
+    overwrite: bool,
 ) -> Result<(), String> {
     const ERROR_SHARING_VIOLATION: u32 = 32;
     const ERROR_LOCK_VIOLATION: u32 = 33;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
 
-    // 目标已存在则失败，禁止静默覆盖；256MB 以上的大文件绕过系统缓存
-    let mut flags = COPY_FILE_FAIL_IF_EXISTS;
+    // 覆盖前先备份旧目标文件
+    let mut backup_wide: Option<Vec<u16>> = None;
+    if overwrite {
+        let bw = make_backup_path_wide(dest_wide);
+        let res = unsafe {
+            MoveFileExW(PCWSTR(dest_wide.as_ptr()), PCWSTR(bw.as_ptr()), MOVEFILE_WRITE_THROUGH)
+        };
+        match res {
+            Ok(()) => backup_wide = Some(bw),
+            Err(e) => {
+                let code = (e.code().0 as u32) & 0xFFFF;
+                // 旧目标已不存在时直接按新建处理，其余错误原样上报
+                if code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND {
+                    return Err(format!("备份目标文件失败：{}", e));
+                }
+            }
+        }
+    }
+
+    // 覆盖模式允许替换目标；非覆盖模式禁止静默覆盖。256MB 以上的大文件绕过系统缓存
+    let mut flags: u32 = if overwrite { 0 } else { COPY_FILE_FAIL_IF_EXISTS };
     if size >= 256 * 1024 * 1024 {
         flags |= COPY_FILE_NO_BUFFERING;
     }
@@ -306,10 +340,27 @@ fn copy_file_win32(
                     global_state.bytes_completed.fetch_add(size, Ordering::Relaxed);
                 }
                 global_state.files_completed.fetch_add(1, Ordering::Relaxed);
+                // 复制成功：删除旧文件备份
+                if let Some(bw) = &backup_wide {
+                    unsafe {
+                        let _ = DeleteFileW(PCWSTR(bw.as_ptr()));
+                    }
+                }
                 return Ok(());
             }
             Err(e) => {
                 if global_state.cancel_flag.load(Ordering::Relaxed) {
+                    // 被取消：清理半成品并还原旧文件
+                    remove_partial_dest(dest_wide);
+                    if let Some(bw) = &backup_wide {
+                        unsafe {
+                            let _ = MoveFileExW(
+                                PCWSTR(bw.as_ptr()),
+                                PCWSTR(dest_wide.as_ptr()),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                            );
+                        }
+                    }
                     return Err("已取消".to_string());
                 }
                 let win32_code = (e.code().0 as u32) & 0xFFFF;
@@ -324,8 +375,17 @@ fn copy_file_win32(
                     thread::sleep(Duration::from_millis(250 * attempt));
                     continue;
                 }
-                // 最终失败时清理半成品目标文件，不在磁盘上留下残缺文件
+                // 最终失败：清理半成品，并把备份改回原名，避免用户原有文件丢失
                 remove_partial_dest(dest_wide);
+                if let Some(bw) = &backup_wide {
+                    unsafe {
+                        let _ = MoveFileExW(
+                            PCWSTR(bw.as_ptr()),
+                            PCWSTR(dest_wide.as_ptr()),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                        );
+                    }
+                }
                 return Err(e.to_string());
             }
         }
@@ -561,10 +621,16 @@ pub fn run_engine_with_work_list(
                     break;
                 }
                 unsafe {
+                    // 用户选择覆盖时允许替换已存在的目标文件
+                    let move_flags = if item.overwrite {
+                        MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING
+                    } else {
+                        MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED
+                    };
                     let res = MoveFileExW(
                         PCWSTR(item.src_wide.as_ptr()),
                         PCWSTR(item.dest_wide.as_ptr()),
-                        MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED,
+                        move_flags,
                     );
                     if res.is_ok() {
                         global_state.files_completed.fetch_add(1, Ordering::Relaxed);
@@ -582,10 +648,16 @@ pub fn run_engine_with_work_list(
                 break;
             }
             unsafe {
+                // 用户选择覆盖时允许替换已存在的目标文件
+                let move_flags = if item.overwrite {
+                    MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING
+                } else {
+                    MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED
+                };
                 let res = MoveFileExW(
                     PCWSTR(item.src_wide.as_ptr()),
                     PCWSTR(item.dest_wide.as_ptr()),
-                    MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED,
+                    move_flags,
                 );
                 if res.is_ok() {
                     global_state.files_completed.fetch_add(1, Ordering::Relaxed);
@@ -635,7 +707,7 @@ pub fn run_engine_with_work_list(
                     break;
                 }
                 set_current_file(&global_state, &item.dest_path);
-                if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &global_state) {
+                if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &global_state, item.overwrite) {
                     global_state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), e));
                 }
             }
@@ -645,7 +717,7 @@ pub fn run_engine_with_work_list(
                         break;
                     }
                     set_current_file(&global_state, &item.dest_path);
-                    if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &global_state) {
+                    if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &global_state, item.overwrite) {
                         global_state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), e));
                     }
                 }
@@ -676,7 +748,7 @@ pub fn run_engine_with_work_list(
                         }
                         let item = &items[current];
                         set_current_file(&state, &item.dest_path);
-                        if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &state) {
+                        if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &state, item.overwrite) {
                             state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), e));
                         }
                     }
@@ -707,7 +779,7 @@ pub fn run_engine_with_work_list(
                                 break;
                             }
                             set_current_file(&state, &item.dest_path);
-                            if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &state) {
+                            if let Err(e) = copy_file_win32(&item.src_wide, &item.dest_wide, item.size, &state, item.overwrite) {
                                 state.failed_files.lock().unwrap_or_else(|e| e.into_inner()).push((item.src_path.clone(), e));
                             }
                         }

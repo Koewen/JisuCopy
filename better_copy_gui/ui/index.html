@@ -71,6 +71,34 @@
         <div class="job-item empty">当前没有进行中的复制任务。</div>
       </div>
 
+      <!-- 同名文件冲突提示浮层（默认隐藏） -->
+      <div class="conflict-overlay" id="conflict-overlay" style="display: none;">
+        <div class="conflict-header">
+          <span class="conflict-title">替换或跳过文件</span>
+          <span class="conflict-counter" id="conflict-counter">1 / 1</span>
+        </div>
+        <div class="conflict-summary" id="conflict-summary">目标文件夹已包含同名文件</div>
+        <div class="conflict-card">
+          <div class="conflict-name" id="conflict-name">—</div>
+          <div class="conflict-meta-row">
+            <span class="conflict-meta" id="conflict-src">源：—</span>
+            <span class="conflict-badge" id="conflict-badge" style="display: none;"></span>
+          </div>
+          <div class="conflict-meta-row">
+            <span class="conflict-meta" id="conflict-dest">目标：—</span>
+          </div>
+        </div>
+        <div class="conflict-actions">
+          <button class="conflict-btn primary" id="conflict-overwrite-btn">替换目标文件</button>
+          <button class="conflict-btn" id="conflict-skip-btn">跳过</button>
+          <button class="conflict-btn" id="conflict-keep-btn">保留两者</button>
+        </div>
+        <label class="conflict-remember">
+          <input type="checkbox" id="conflict-apply-all" checked>
+          <span>为所有冲突执行此操作</span>
+        </label>
+      </div>
+
       <!-- 错误汇总浮层（默认隐藏） -->
       <div class="error-overlay" id="error-overlay" style="display: none;">
         <div class="error-header">
